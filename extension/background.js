@@ -91,7 +91,10 @@ async function start(next, why) {
   if (starting || (await chrome.storage.session.get("job")).job) return;
   starting = true;
   try {
-    const tab = await chrome.tabs.create({ url: next.upload_page, active: true });
+    // One tab per post: reuse a tab already on that site's upload page instead of opening another.
+    const host = new URL(next.upload_page).hostname;
+    const same = (await chrome.tabs.query({})).find((t) => { try { return new URL(t.url || "").hostname === host; } catch { return false; } });
+    const tab = same ? await chrome.tabs.update(same.id, { url: next.upload_page, active: true }) : await chrome.tabs.create({ url: next.upload_page, active: true });
     await chrome.storage.session.set({ job: { ...next, tab: tab.id, started: Date.now() } });
     await note(`Posting to ${next.destination?.name || next.platform}${next.auto ? " (Auto-post)" : ": fill-in, you press Post"}`);
   } finally { starting = false; }
@@ -125,6 +128,8 @@ async function waitLoop() {
 async function finish(job, result) {
   const cfg = await settings();
   await chrome.storage.session.remove("job");
+  // Done with it either way (the reason is in the popup and in Vyral): close the tab so tabs don't pile up.
+  setTimeout(() => chrome.tabs.remove(job.tab).catch(() => {}), result.posted ? 8000 : 3000);
   try {
     await call(cfg, "/companion/result", { method: "POST", body: JSON.stringify({ output_id: job.output_id, ...result }) });
   } catch (e) { await note(`Couldn't tell Vyral: ${e.message}`); }
