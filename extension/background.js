@@ -1,6 +1,6 @@
 // Vyral Companion: asks Vyral for the next approved video that's due, opens the site's upload page, and reports
 // back what happened. The page itself (common.js + sites/*.js) puts the video in and fills in the caption.
-const DEFAULTS = { address: "http://127.0.0.1:47821", token: "", enabled: false, every: 5, label: "" };
+const DEFAULTS = { address: "http://127.0.0.1:47821", token: "", enabled: false, paused: false, every: 5, label: "" };
 const LIMIT_MS = 25 * 60 * 1000; // a post that hasn't finished in 25 minutes is given up on (it waits an hour in Vyral)
 
 async function settings() {
@@ -47,7 +47,7 @@ async function heartbeat() {
   let bundled, openPages;
   try {
     ({ bundled_version: bundled, open_pages: openPages } = await call(cfg, "/companion/status", { method: "POST",
-      body: JSON.stringify({ version, enabled: !!cfg.enabled, every: Number(cfg.every) || 5, seen: status,
+      body: JSON.stringify({ version, enabled: !!cfg.enabled && !cfg.paused, paused: !!cfg.paused, every: Number(cfg.every) || 5, seen: status,
         instance: cfg.instance, label: cfg.label }) }));
   } catch { return; } // tick() says when Vyral can't be reached
   if (openPages) openAccounts(); // Vyral just started and opened this profile
@@ -73,7 +73,7 @@ function newer(a, b) {
 async function tick() {
   await heartbeat();
   const cfg = await settings();
-  if (!cfg.enabled || !cfg.token) return;
+  if (!cfg.enabled || cfg.paused || !cfg.token) return;
   const { job } = await chrome.storage.session.get("job");
   if (job) {
     if (Date.now() - job.started > LIMIT_MS) await finish(job, { posted: false, reason: "It didn't finish within 25 minutes" });
@@ -110,7 +110,7 @@ async function waitLoop() {
   try {
     for (;;) {
       const cfg = await settings();
-      if (!cfg.enabled || !cfg.token) return;
+      if (!cfg.enabled || cfg.paused || !cfg.token) return;
       if ((await chrome.storage.session.get("job")).job) { await new Promise((r) => setTimeout(r, 5000)); continue; } // one post at a time
       try {
         const { job: next, why } = await call(cfg, "/companion/wait?timeout=25&instance=" + cfg.instance);
@@ -249,6 +249,7 @@ async function openAccounts() {
 
 chrome.storage.onChanged.addListener((c, area) => {
   if (area === "local" && c.enabled && c.enabled.newValue && !c.enabled.oldValue) { openAccounts(); waitLoop(); }
+  if (area === "local" && c.paused && !c.paused.newValue && c.paused.oldValue) waitLoop(); // resumed
 });
 
 async function schedule() {
