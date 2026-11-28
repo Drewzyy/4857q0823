@@ -5,10 +5,6 @@ Vyral.run(async (job, cfg) => {
   const editor = await Vyral.waitFor(() => document.querySelector(
     '[data-e2e="caption_container"] [contenteditable="true"], .public-DraftEditor-content[contenteditable="true"], div[contenteditable="true"]'),
   120000, "the caption box");
-  await Vyral.sleep(1500); // TikTok fills in the file name first: replaced below
-  Vyral.type(editor, job.caption);
-  document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); // close hashtag suggestions
-  editor.blur();
   const postButton = () => {
     const b = document.querySelector('button[data-e2e="post_video_button"]') || Vyral.byText(/^post$/i, "button");
     return b && !b.disabled && b.getAttribute("aria-disabled") !== "true" ? b : null;
@@ -34,6 +30,14 @@ Vyral.run(async (job, cfg) => {
   const handleChecks = () => { const b = checksPopup(); if (b) { b.click(); calmSince = 0; } return !!b; };
   await Vyral.waitFor(() => { handleChecks(); return postButton() && uploaded() && !checking(); }, 15 * 60000, "the video to finish uploading and checking");
   await Vyral.sleep(4000); // let the cover and the checks settle
+  // The caption goes in only now: TikTok rebuilds the form while the video uploads, and typing during that is what
+  // crashed it. The caption box may have been replaced, so it's looked up again.
+  const box = document.querySelector('[data-e2e="caption_container"] [contenteditable="true"], .public-DraftEditor-content[contenteditable="true"]') || editor;
+  Vyral.paste(box, job.caption);
+  await Vyral.sleep(800);
+  document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); // close hashtag suggestions
+  box.blur();
+  await Vyral.sleep(1500);
   const failed = () => {
     const box = [...document.querySelectorAll('[role="dialog"], [role="alert"], [class*="toast" i], [class*="modal" i]')]
       .find((el) => /something went wrong|try again|couldn'?t (post|upload)|failed/i.test(el.innerText || ""));
