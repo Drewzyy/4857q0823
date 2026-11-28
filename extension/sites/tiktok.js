@@ -22,7 +22,17 @@ Vyral.run(async (job, cfg) => {
     calmSince = calmSince || Date.now();
     return /uploaded|upload complete|100\s?%/i.test(document.body.innerText) || Date.now() - calmSince > 20000;
   };
-  await Vyral.waitFor(() => postButton() && uploaded(), 15 * 60000, "the video to finish uploading");
+  // TikTok asks "Turn on automatic content checks?". Skipping it is what made posts fail, so the extension says
+  // yes (TikTok then checks the video for copyright and its rules) and waits for the checks to finish.
+  const checksPopup = () => {
+    const box = [...document.querySelectorAll('[role="dialog"], [class*="modal" i], [class*="popup" i]')]
+      .find((el) => /automatic (content )?check/i.test(el.innerText || ""));
+    return box ? [...box.querySelectorAll("button")].find((x) => /^turn on$|^turn on checks$|^enable$/i.test((x.innerText || "").trim())) : null;
+  };
+  const checking = () => /checking|in progress|running checks/i.test(
+    [...document.querySelectorAll("*")].find((el) => el.children.length < 40 && /content check|copyright check/i.test(el.innerText || ""))?.innerText || "");
+  const handleChecks = () => { const b = checksPopup(); if (b) { b.click(); calmSince = 0; } return !!b; };
+  await Vyral.waitFor(() => { handleChecks(); return postButton() && uploaded() && !checking(); }, 15 * 60000, "the video to finish uploading and checking");
   await Vyral.sleep(4000); // let the cover and the checks settle
   const failed = () => {
     const box = [...document.querySelectorAll('[role="dialog"], [role="alert"], [class*="toast" i], [class*="modal" i]')]
@@ -35,9 +45,14 @@ Vyral.run(async (job, cfg) => {
   };
   const done = () => /manage your posts|your video (has been|is being) (uploaded|posted)|video published|posted/i.test(document.body.innerText)
     || /\/tiktokstudio\/content/.test(location.pathname);
+  let agains = 0;
   await Vyral.press(postButton(), job, "filled in. Check it, then press Post.", postButton);
   for (let tries = 1; ; tries++) { // TikTok sometimes refuses the first press; one more try after a pause, like a person would
-    const what = await Vyral.waitFor(() => done() ? "done" : failed(), 20 * 60000, "the post to go out");
+    let asked = false; // the checks popup can also come up after Post: turn them on, let them run, press Post again
+    const what = await Vyral.waitFor(() => { if (handleChecks()) asked = true; return done() ? "done" : failed() || (asked && !checking() && postButton() ? "again" : null); },
+      20 * 60000, "the post to go out");
+    if (what === "again" && (agains = (agains || 0) + 1) <= 3) { await Vyral.sleep(3000); postButton()?.click(); tries--; continue; }
+    if (what === "again") throw new Error("TikTok kept asking to turn on content checks: turn them on in TikTok Studio's settings once, then try again");
     if (what === "done") break;
     if (tries >= 2) throw new Error(`TikTok said: ${what}`);
     closeError();
