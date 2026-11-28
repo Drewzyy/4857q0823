@@ -35,6 +35,8 @@ Vyral.run(async (job, cfg) => {
   const box = document.querySelector('[data-e2e="caption_container"] [contenteditable="true"], .public-DraftEditor-content[contenteditable="true"]') || editor;
   Vyral.paste(box, job.caption);
   await Vyral.sleep(800);
+  if (job.caption && !(box.innerText || "").includes(job.caption.slice(0, 20))) Vyral.type(box, job.caption); // paste ignored: type it (the form is settled now)
+  await Vyral.sleep(500);
   document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); // close hashtag suggestions
   box.blur();
   await Vyral.sleep(1500);
