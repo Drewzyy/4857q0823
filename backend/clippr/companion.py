@@ -43,9 +43,11 @@ def _posted_today(s: Session, dest_id: int) -> int:
                                                                        ClipOutput.uploaded_at >= start)) or 0
 
 
-def next_job(s: Session, why: list[str] | None = None) -> dict | None:
+def next_job(s: Session, why: list[str] | None = None, instance: str | None = None) -> dict | None:
     """The next video the extension should post now, with everything it needs, or None. why, if given, gets the
-    reason each approved video is waiting, so the extension can say why nothing is posting."""
+    reason each approved video is waiting, so the extension can say why nothing is posting. instance (the asking
+    extension, one per Chrome profile) gets only videos for a page that profile is signed into (route), and the
+    video is leased to it so another profile doesn't take it too."""
     why = [] if why is None else why
     cfg = load_settings(s).posting
     now = datetime.now(timezone.utc)
@@ -77,6 +79,16 @@ def next_job(s: Session, why: list[str] | None = None) -> dict | None:
         if not yours and datetime.fromisoformat(pkg["post_after"]) > now:
             why.append(f"next post time {pkg['post_after']} (posting hours and spacing, Settings)")
             continue
+        if instance is not None:
+            lease = _leases.get(o.id)
+            if lease and lease[0] != instance and now < lease[1]:
+                why.append(f"being posted from {_label(lease[0])}")
+                continue
+            ok, reason = route(o, instance)
+            if not ok:
+                why.append(reason)
+                continue
+            _leases[o.id] = (instance, now + LEASE)
         # Your Approve is your go-ahead to press Post; any login, captcha or check still stops it and asks you.
         auto = yours or bool(st.get("auto_post")) and not cfg.auto_post_kill_switch and (clip.safety or {}).get("status") == "pass"
         return {**pkg, "upload_page": UPLOAD_PAGES[o.platform], "video": f"/companion/video/{o.id}", "auto": auto,
@@ -84,11 +96,50 @@ def next_job(s: Session, why: list[str] | None = None) -> dict | None:
     return None
 
 
+# ---- several Chrome profiles (one extension install each, for different accounts on one site) ----
+LEASE = timedelta(minutes=25)  # the extension's own limit for one post
+_leases: dict[int, tuple[str, datetime]] = {}  # output id -> (instance, until): handed out, not to anyone else
+
+
+def _acc(o) -> dict:
+    d = o.destination
+    return {"platform": o.platform, "handle": d.handle if d else "", "display_name": d.display_name if d else ""}
+
+
+def _cant_tell(seen: dict | None) -> bool:
+    return not seen or seen.get("signedIn") is None or seen.get("signedIn") is True and not (seen.get("handle") or seen.get("name"))
+
+
+def posts_from(acc: dict) -> str | None:
+    """The connected profile signed in as this page (green), if any."""
+    return next((i for i, b in _live().items() if light(acc, b["seen"].get(acc["platform"]))[0] == "green"), None)
+
+
+def route(o, instance: str) -> tuple[bool, str]:
+    """May this profile post this video? Only when it's signed in as its page there. Single profile on a site that
+    can't tell who's signed in: yes, as before. Never a profile signed in as someone else."""
+    acc = _acc(o)
+    live = _live()
+    mine = _beats.get(instance, {"seen": {}})["seen"].get(o.platform)
+    if light(acc, mine)[0] == "green":
+        return True, ""
+    if (who := posts_from(acc)):
+        return False, f"{acc['handle'] or acc['display_name']} posts from {_label(who)}"
+    if set(live) <= {instance} and _cant_tell(mine):
+        return True, ""
+    return False, f"no Chrome profile is signed in as {acc['handle'] or acc['display_name']}"
+
+
+def _release(oid: int) -> None:
+    _leases.pop(oid, None)
+
+
 def posted(ctx, oid: int, post_url: str | None) -> dict:
     """The extension posted it. With the link: recorded and checked like Muse's. Without: marked uploaded; the link
     is found from the page later where it can be (TikTok, YouTube)."""
     from .api.analytics import link_post
     with ctx.db.session() as s:
+        _release(oid)
         o = s.get(ClipOutput, oid)
         if not o or o.review != "approved":
             raise ValueError("No approved video with that id")
@@ -107,6 +158,7 @@ def posted(ctx, oid: int, post_url: str | None) -> dict:
 
 def failed(ctx, oid: int, reason: str) -> dict:
     """The extension couldn't post it (a captcha, a login, the site changed): it waits an hour and the reason shows."""
+    _release(oid)
     with ctx.db.session() as s:
         o = s.get(ClipOutput, oid)
         if not o:
@@ -215,8 +267,18 @@ def open_sites(s: Session) -> list[str]:
     import sys
     import webbrowser
     from .models import DestinationAccount
-    if not load_settings(s).posting.open_sites_on_start:
+    cfg = load_settings(s).posting
+    if not cfg.open_sites_on_start:
         return []
+    if cfg.chrome_profiles:  # each ticked profile opens; its extension opens the pages it's signed into
+        global _ask_open
+        _ask_open = datetime.now(timezone.utc)
+        for d in cfg.chrome_profiles:
+            try:
+                open_profile(d)
+            except Exception:
+                pass
+        return [f"profile:{d}" for d in cfg.chrome_profiles]
     sites = sorted({d.platform for d in s.scalars(select(DestinationAccount).where(DestinationAccount.enabled.is_(True))).unique()
                     if d.platform in UPLOAD_PAGES})
     urls = [UPLOAD_PAGES[p] for p in sites]
@@ -235,8 +297,86 @@ def open_sites(s: Session) -> list[str]:
     return urls
 
 
+def chrome_user_data():
+    """Chrome's own folder of profiles on this computer, or None."""
+    import os
+    import sys
+    from pathlib import Path
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA")
+        return Path(base) / "Google" / "Chrome" / "User Data" if base else None
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Google" / "Chrome"
+    return Path.home() / ".config" / "google-chrome"
+
+
+def chrome_profiles(folder=None) -> list[dict]:
+    """The Chrome profiles on this computer: only each one's folder name and display name, from Local State's
+    profile list. Nothing else in that file is read."""
+    import json
+    folder = folder or chrome_user_data()
+    try:
+        cache = json.loads((folder / "Local State").read_text(encoding="utf-8")).get("profile", {}).get("info_cache", {})
+    except (OSError, ValueError, AttributeError, TypeError):
+        return []
+    if not isinstance(cache, dict):
+        return []
+    return sorted(({"dir": str(d)[:100], "name": str((v.get("name") if isinstance(v, dict) else None) or d)[:100]}
+                   for d, v in cache.items()), key=lambda p: (p["dir"] != "Default", p["dir"]))
+
+
+def chrome_exe() -> str | None:
+    """chrome.exe on Windows: the registry's App Paths, else the standard install places."""
+    import os
+    from pathlib import Path
+    try:
+        import winreg
+        for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                with winreg.OpenKey(root, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe") as k:
+                    path = winreg.QueryValue(k, None)
+                if path and Path(path).exists():
+                    return path
+            except OSError:
+                pass
+    except ImportError:
+        pass
+    for env in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        if os.environ.get(env) and (p := Path(os.environ[env]) / "Google" / "Chrome" / "Application" / "chrome.exe").exists():
+            return str(p)
+    return None
+
+
+def open_command(profile_dir: str) -> list[str] | None:
+    import shutil
+    import sys
+    arg = f"--profile-directory={profile_dir}"
+    if sys.platform == "darwin":
+        return ["open", "-na", "Google Chrome", "--args", arg]
+    if sys.platform == "win32":
+        exe = chrome_exe()
+        return [exe, arg] if exe else None
+    exe = shutil.which("google-chrome")
+    return [exe, arg] if exe else None
+
+
+def open_profile(profile_dir: str) -> bool:
+    """Opens Chrome in that profile (a folder name from chrome_profiles, never anything else)."""
+    import subprocess
+    if profile_dir not in {p["dir"] for p in chrome_profiles()}:
+        return False
+    cmd = open_command(profile_dir)
+    if not cmd:
+        return False
+    subprocess.Popen(cmd)
+    return True
+
+
 # ---- is the extension connected, and signed in where it should be: its heartbeat (POST /companion/status) ----
-_beat: dict = {}  # the latest heartbeat, in memory: gone when Vyral restarts until the extension's next tick
+_beats: dict[str, dict] = {}  # instance id (one per Chrome profile) -> its latest heartbeat, in memory
+_order: dict[str, int] = {}  # instance -> its number, for the default name "Chrome profile N"
+_ask_open: datetime | None = None  # Vyral started and opened profiles: each extension opens its pages once
+FORGET = timedelta(hours=1)
 SITE_NAMES = {"tiktok": "TikTok", "instagram": "Instagram", "youtube": "YouTube"}
 
 
@@ -271,25 +411,61 @@ def heartbeat(body: dict) -> dict:
         every = min(60.0, max(1.0, float(body.get("every") or 5)))
     except (TypeError, ValueError):
         every = 5.0
-    _beat.clear()
-    _beat.update(version=str(body.get("version") or "")[:20], enabled=bool(body.get("enabled")), every=every, seen=seen,
-                 at=datetime.now(timezone.utc))
-    return {"ok": True, "bundled_version": bundled_version()}
+    now = datetime.now(timezone.utc)
+    inst = _instance(body.get("instance"))
+    for i in [i for i, b in _beats.items() if now - b["at"] > FORGET]:
+        _beats.pop(i)
+    prev = _beats.get(inst, {})
+    _order.setdefault(inst, len(_order) + 1)
+    _beats[inst] = dict(version=str(body.get("version") or "")[:20], enabled=bool(body.get("enabled")), every=every, seen=seen,
+                        at=now, label=str(body.get("label") or "").strip()[:40], opened=prev.get("opened"))
+    out = {"ok": True, "bundled_version": bundled_version()}
+    if _ask_open and (not prev.get("opened") or prev["opened"] < _ask_open):
+        _beats[inst]["opened"] = now
+        out["open_pages"] = True
+    return out
+
+
+def _instance(v) -> str:
+    import re
+    v = str(v or "")
+    return v if re.fullmatch(r"[A-Za-z0-9-]{1,64}", v) else ""
+
+
+def _label(inst: str) -> str:
+    b = _beats.get(inst) or {}
+    return b.get("label") or f"Chrome profile {_order.get(inst, 1)}"
+
+
+def _live() -> dict[str, dict]:
+    """Instances heard from within twice their interval."""
+    now = datetime.now(timezone.utc)
+    return {i: b for i, b in _beats.items() if now - b["at"] <= timedelta(minutes=2 * b.get("every", 5))}
 
 
 def status(s: Session, data_dir=None) -> dict:
     """For the app: is the extension connected (a heartbeat within twice its interval), and each page's light."""
-    now = datetime.now(timezone.utc)
-    at = _beat.get("at")
-    connected = bool(at and now - at <= timedelta(minutes=2 * _beat.get("every", 5)))
-    seen = _beat.get("seen", {}) if connected else {}
+    live = _live()
+    last = max(_beats.values(), key=lambda b: b["at"], default={})
+    pages = accounts(s)
+    profiles = [{"id": i, "label": _label(i), "version": b["version"] or None, "enabled": b["enabled"], "last_seen": b["at"].isoformat(),
+                 "accounts": [{"id": a["id"], "light": light(a, b["seen"].get(a["platform"]))[0], "text": light(a, b["seen"].get(a["platform"]))[1]}
+                              for a in pages if b["seen"].get(a["platform"]) and b["seen"][a["platform"]].get("signedIn")]}
+                for i, b in sorted(live.items(), key=lambda x: _order.get(x[0], 0))]
     rows = []
-    for a in accounts(s):
-        lt, text = light(a, seen.get(a["platform"]))
-        rows.append({**a, "site": SITE_NAMES[a["platform"]], "light": lt, "text": text, "seen": seen.get(a["platform"])})
-    return {"connected": connected, "last_seen": at.isoformat() if at else None, "version": _beat.get("version") or None,
-            "enabled": bool(_beat.get("enabled")) if connected else False, "bundled_version": bundled_version(),
-            "folder": str(install_folder(data_dir)) if data_dir else None, "accounts": rows}
+    for a in pages:
+        # the page's light: green from any profile, else what the latest profile shows
+        who = posts_from(a)
+        seen = (live[who] if who else live.get(next(iter(sorted(live, key=lambda i: live[i]["at"], reverse=True)), ""), {"seen": {}}))["seen"].get(a["platform"])
+        lt, text = light(a, seen)
+        alone = len(live) == 1 and _cant_tell(seen)
+        rows.append({**a, "site": SITE_NAMES[a["platform"]], "light": lt, "text": text, "seen": seen,
+                     "posts_from": _label(who) if who else (_label(next(iter(live))) if alone else None)})
+    cfg = load_settings(s).posting
+    return {"connected": bool(live), "last_seen": last["at"].isoformat() if last else None, "version": last.get("version") or None,
+            "enabled": any(b["enabled"] for b in live.values()), "bundled_version": bundled_version(),
+            "folder": str(install_folder(data_dir)) if data_dir else None, "accounts": rows, "profiles": profiles,
+            "chrome_profiles": [{**p, "open": p["dir"] in cfg.chrome_profiles} for p in chrome_profiles()]}
 
 
 # ---- updating it: the bundled extension, copied to a folder that stays put, for Chrome's Load unpacked ----

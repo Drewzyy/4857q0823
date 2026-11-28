@@ -19,6 +19,14 @@ def _offline_emoji(monkeypatch):
     monkeypatch.setenv("CLIPPR_OFFLINE_EMOJI", "1")
 
 
+@pytest.fixture(autouse=True)
+def _fresh_companion():
+    """The extension's profiles and leases live in memory: each test starts with none."""
+    from clippr import companion
+    companion._beats.clear(), companion._leases.clear(), companion._order.clear()
+    companion._ask_open = None
+
+
 @pytest.fixture
 def ctx(tmp_path):
     cfg = Config(data_dir=tmp_path / "data", port=8765, api_token=TOKEN, run_worker=False, secret_backend="memory")

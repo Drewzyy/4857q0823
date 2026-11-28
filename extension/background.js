@@ -1,10 +1,17 @@
 // Vyral Companion: asks Vyral for the next approved video that's due, opens the site's upload page, and reports
 // back what happened. The page itself (common.js + sites/*.js) puts the video in and fills in the caption.
-const DEFAULTS = { address: "http://127.0.0.1:47821", token: "", enabled: false, every: 5 };
+const DEFAULTS = { address: "http://127.0.0.1:47821", token: "", enabled: false, every: 5, label: "" };
 const LIMIT_MS = 25 * 60 * 1000; // a post that hasn't finished in 25 minutes is given up on (it waits an hour in Vyral)
 
 async function settings() {
-  return { ...DEFAULTS, ...(await chrome.storage.local.get(Object.keys(DEFAULTS))) };
+  return { ...DEFAULTS, ...(await chrome.storage.local.get(Object.keys(DEFAULTS))), instance: await instance() };
+}
+
+// This install's id: one per Chrome profile, so Vyral sends each profile only the posts of the accounts it's signed into.
+async function instance() {
+  let { instance: id } = await chrome.storage.local.get("instance");
+  if (!id) { id = crypto.randomUUID(); await chrome.storage.local.set({ instance: id }); }
+  return id;
 }
 
 async function call(cfg, path, init = {}) {
@@ -37,11 +44,13 @@ async function heartbeat() {
   if (!cfg.token) return;
   const { status = {} } = await chrome.storage.local.get("status");
   const version = chrome.runtime.getManifest().version;
-  let bundled;
+  let bundled, openPages;
   try {
-    ({ bundled_version: bundled } = await call(cfg, "/companion/status", { method: "POST",
-      body: JSON.stringify({ version, enabled: !!cfg.enabled, every: Number(cfg.every) || 5, seen: status }) }));
+    ({ bundled_version: bundled, open_pages: openPages } = await call(cfg, "/companion/status", { method: "POST",
+      body: JSON.stringify({ version, enabled: !!cfg.enabled, every: Number(cfg.every) || 5, seen: status,
+        instance: cfg.instance, label: cfg.label }) }));
   } catch { return; } // tick() says when Vyral can't be reached
+  if (openPages) openAccounts(); // Vyral just started and opened this profile
   const { job } = await chrome.storage.session.get("job");
   if (bundled && newer(bundled, version) && !job) {
     const { reloadedFor } = await chrome.storage.local.get("reloadedFor");
@@ -71,7 +80,7 @@ async function tick() {
     return; // one post at a time
   }
   let next, why;
-  try { ({ job: next, why } = await call(cfg, "/companion/next")); } catch (e) { await note(`Can't reach Vyral: ${e.message}`); return; }
+  try { ({ job: next, why } = await call(cfg, "/companion/next?instance=" + cfg.instance)); } catch (e) { await note(`Can't reach Vyral: ${e.message}`); return; }
   await start(next, why);
   waitLoop(); // the alarm also restarts the fast loop if Chrome put the worker to sleep
 }
@@ -101,7 +110,7 @@ async function waitLoop() {
       if (!cfg.enabled || !cfg.token) return;
       if ((await chrome.storage.session.get("job")).job) { await new Promise((r) => setTimeout(r, 5000)); continue; } // one post at a time
       try {
-        const { job: next, why } = await call(cfg, "/companion/wait?timeout=25");
+        const { job: next, why } = await call(cfg, "/companion/wait?timeout=25&instance=" + cfg.instance);
         backoff = 2000;
         if (next) await start(next, why);
       } catch (e) {
@@ -217,10 +226,15 @@ async function refresh() { // the open site tabs look again and report (no new t
   }
 }
 
-async function openAccounts() { // when it's turned on: the upload page of each site with a page ticked, one tab per site
+// When it's turned on, at Chrome startup and when Vyral starts: the upload page of each site with a page ticked that
+// this profile was last seen signed into (all ticked ones until it has seen any), one tab per site.
+async function openAccounts() {
   const got = await accounts();
   if (got.error) { await note(got.error); return; }
-  const pages = [...new Set(got.accounts.filter((a) => got.openOnStart[a.id] !== false).map((a) => a.upload_page))];
+  const norm = (s) => String(s || "").trim().replace(/^@/, "").toLowerCase();
+  const mine = (a) => { const s = got.status[a.platform]; return s && s.signedIn && [norm(a.handle), norm(a.display_name)].includes(norm(s.handle || s.name)); };
+  const ticked = got.accounts.filter((a) => got.openOnStart[a.id] !== false);
+  const pages = [...new Set((ticked.some(mine) ? ticked.filter(mine) : ticked).map((a) => a.upload_page))];
   const open = (await chrome.tabs.query({ url: SITE_TABS })).map((t) => { try { return new URL(t.url).hostname; } catch { return ""; } });
   const site = (h) => h.replace(/^(www|studio)\./, ""); // youtube.com and studio.youtube.com are one site
   for (const url of pages) { // Vyral opens these at startup too: a site already open isn't opened again
@@ -239,6 +253,7 @@ async function schedule() {
 chrome.runtime.onInstalled.addListener(schedule);
 chrome.runtime.onStartup.addListener(schedule);
 chrome.runtime.onStartup.addListener(heartbeat);
+chrome.runtime.onStartup.addListener(async () => { if ((await settings()).enabled) openAccounts(); });
 waitLoop(); // each time the worker starts
 chrome.storage.onChanged.addListener((c) => { if (c.every) schedule(); });
 chrome.alarms.onAlarm.addListener((a) => { if (a.name === "tick") tick(); });

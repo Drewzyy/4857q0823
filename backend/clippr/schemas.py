@@ -177,6 +177,8 @@ class SafetySettings(Strict):
 
 class PostingSettings(Strict):
     open_sites_on_start: bool = True  # the desktop app opens each posting site's upload page in Chrome when it starts
+    # Chrome profile folders (from Chrome's Local State) opened at startup; empty: the upload pages in the default profile
+    chrome_profiles: list[str] = Field(default_factory=list, max_length=20)
     auto_post_kill_switch: bool = False  # on: nothing posts by itself, whatever each page's Auto-post says
     mcp_enabled: bool = True  # the bridge Muse connects to (token required)
     # Where it listens: this computer only (127.0.0.1), or this computer's Tailscale address so Muse on your other

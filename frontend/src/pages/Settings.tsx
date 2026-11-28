@@ -593,6 +593,16 @@ function CompanionCard() {
   const folder = async () => { try { await api.companionFolder(); } catch (e) { toast("err", e instanceof Error ? e.message : String(e)); } };
   const on = !!data?.connected;
   const bridge = useQuery({ queryKey: ["bridge"], queryFn: api.bridge, refetchInterval: 20000 }).data?.mcp;
+  const qc = useQueryClient();
+  const byId = new Map((data?.accounts ?? []).map((a) => [a.id, a]));
+  const tickProfile = async (dir: string, open: boolean) => {
+    const now = (data?.chrome_profiles ?? []).filter((p) => p.open && p.dir !== dir).map((p) => p.dir);
+    try {
+      await api.saveSettings({ posting: { chrome_profiles: open ? [...now, dir] : now } });
+      await qc.invalidateQueries({ queryKey: ["companion"] });
+      await qc.invalidateQueries({ queryKey: ["settings"] });
+    } catch (e) { toast("err", e instanceof Error ? e.message : String(e)); }
+  };
   return (
     <div className="card stack" style={{ maxWidth: 820, marginTop: 16 }}>
       <h2>Chrome extension: Vyral Companion</h2>
@@ -614,6 +624,21 @@ function CompanionCard() {
               <span title={a.site}>{LOGOS[a.platform]}</span>
               <strong>{a.display_name}</strong><span className="muted">{a.handle}</span>
               <span className="muted">{on ? a.text : "Extension not connected"}</span>
+              <span className="muted" data-testid="companion-posts-from">{a.posts_from ? `Posts from: ${a.posts_from}` : "No profile signed in"}</span>
+            </div>))}
+        </div>)}
+      {data && data.profiles.length > 0 && (
+        <div className="stack" style={{ gap: 6 }}>
+          <strong className="small">Connected Chrome profiles</strong>
+          {data.profiles.map((p) => (
+            <div key={p.id} className="small" data-testid="companion-profile">
+              <div className="row"><strong>{p.label}</strong><span className="muted">Version {p.version ?? "?"}, last seen {relTime(p.last_seen)}{p.enabled ? "" : ", posting off"}</span></div>
+              {p.accounts.length ? p.accounts.map((x) => byId.get(x.id) && (
+                <div key={x.id} className="row" style={{ paddingLeft: 14 }}>
+                  <span title={x.text} style={{ width: 10, height: 10, borderRadius: 5, background: LIGHT[x.light] }} />
+                  <span title={byId.get(x.id)!.site}>{LOGOS[byId.get(x.id)!.platform]}</span>
+                  <span>{byId.get(x.id)!.display_name}</span><span className="muted">{x.text}</span>
+                </div>)) : <div className="muted" style={{ paddingLeft: 14 }}>Not signed into any of your pages yet</div>}
             </div>))}
         </div>)}
       {data && !data.accounts.length && <p className="small muted">No TikTok, Instagram or YouTube pages yet (Destinations).</p>}
@@ -632,6 +657,21 @@ function CompanionCard() {
         <button className="btn sm" disabled={!data?.folder} onClick={async () => { await navigator.clipboard.writeText(data?.folder || ""); toast("ok", "Folder path copied"); }}>Copy path</button>
         <button className="btn sm" onClick={folder}>Show folder</button>
       </div>
+      <p className="small">Another account on the same site (two TikToks, say): use a second Chrome profile.</p>
+      <ol className="small" style={{ margin: 0, paddingLeft: 18, lineHeight: 1.7 }}>
+        <li>In Chrome, press your profile picture (top right), then <strong>Add</strong>, and open the new profile (or open one you already have).</li>
+        <li>In that profile, open <code>chrome://extensions</code>, turn on <strong>Developer mode</strong>, press <strong>Load unpacked</strong> and pick the same folder.</li>
+        <li>In its settings, paste the same bridge token, give it a <strong>Profile name</strong> (for example TikTok 2), tick <strong>Post approved videos</strong> and Save.</li>
+        <li>Sign into that account on the site in that profile. Each video then posts from the profile signed in as its page.</li>
+      </ol>
+      {data && data.chrome_profiles.length > 0 && (
+        <div className="stack" style={{ gap: 4 }}>
+          <strong className="small">Open with Vyral</strong>
+          <span className="small muted">When Vyral starts, open Chrome in these profiles; each opens the upload pages it's signed into. None ticked: the upload pages open in your usual Chrome profile.</span>
+          {data.chrome_profiles.map((p) => (
+            <label key={p.dir} className="check small"><input type="checkbox" checked={p.open} onChange={(e) => void tickProfile(p.dir, e.target.checked)} />
+              {p.name} <span className="muted">open at startup</span></label>))}
+        </div>)}
       <p className="small muted">Updates: Vyral keeps this folder up to date when it updates, and the extension reloads itself with the new version when
         nothing is posting. When Vyral starts it opens the upload page of each site you post to; the extension doesn't open a second tab for a site already open.</p>
       <p className="small muted">From your phone: with the bridge on your Tailscale address (above), each "Post ready" Discord ping has a link. Open it on your

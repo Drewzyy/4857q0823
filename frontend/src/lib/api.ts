@@ -56,7 +56,7 @@ export interface AppSettings {
   safety: { banned_words: string[]; banned_scenes: string[]; banned_games: string[] };
   dropbox: { auto_upload: boolean; folder: string; app_key: string };
   obsidian: { vault: string };
-  posting: { auto_post_kill_switch: boolean; open_sites_on_start: boolean; mcp_enabled: boolean; mcp_host: string; mcp_port: number; min_virality: number; spacing_minutes: number; per_streamer_day: number; post_from: number; post_until: number };
+  posting: { auto_post_kill_switch: boolean; open_sites_on_start: boolean; chrome_profiles: string[]; mcp_enabled: boolean; mcp_host: string; mcp_port: number; min_virality: number; spacing_minutes: number; per_streamer_day: number; post_from: number; post_until: number };
 }
 export interface Bridge { mcp: { running: boolean; port: number | null; error: string | null; enabled: boolean; url: string; host: string; token: string } }
 export interface RefPost {
@@ -95,11 +95,16 @@ export interface StyleView {
 }
 export interface CompanionAccount {
   id: number; platform: "tiktok" | "instagram" | "youtube"; site: string; handle: string; display_name: string; upload_page: string;
-  light: "green" | "amber" | "grey"; text: string; seen: { at: string | null } | null;
+  light: "green" | "amber" | "grey"; text: string; seen: { at: string | null } | null; posts_from: string | null;
+}
+export interface CompanionProfile {
+  id: string; label: string; version: string | null; enabled: boolean; last_seen: string;
+  accounts: { id: number; light: "green" | "amber" | "grey"; text: string }[];
 }
 export interface CompanionStatus {
   connected: boolean; last_seen: string | null; version: string | null; enabled: boolean; bundled_version: string | null;
-  folder: string | null; accounts: CompanionAccount[];
+  folder: string | null; accounts: CompanionAccount[]; profiles: CompanionProfile[];
+  chrome_profiles: { dir: string; name: string; open: boolean }[];
 }
 
 export interface Learned {

@@ -476,7 +476,7 @@ def create_app(ctx) -> FastAPI:
         why: list[str] = []
         def find():
             with ctx.db.session() as s:
-                return companion.next_job(s, why)
+                return companion.next_job(s, why, companion._instance(request.query_params.get("instance")))
         job = await run_in_threadpool(find)
         return JSONResponse({"job": job, "why": None if job else (why[0] if why else "no approved videos waiting to post")})
 
@@ -492,7 +492,7 @@ def create_app(ctx) -> FastAPI:
         def find():
             why.clear()
             with ctx.db.session() as s:
-                return companion.next_job(s, why)
+                return companion.next_job(s, why, companion._instance(request.query_params.get("instance")))
         until = time.monotonic() + min(max(timeout, 0.0), 25.0)
         while not (job := await run_in_threadpool(find)) and time.monotonic() < until:
             await asyncio.sleep(1)
