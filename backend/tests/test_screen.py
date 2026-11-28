@@ -53,7 +53,7 @@ def test_the_headline_shows_for_the_opening_seconds_only():
     db[300:320] = -5
     e = preedit.apply({"start": 0.0, "end": 40.0, "texts": []}, words, db, "Kai couldn't believe it", hook=False, named=True)
     head = next(x for x in e["texts"] if x.get("headline"))
-    assert head["end"] <= preedit.TITLE_SECONDS + 0.01 and head["y_percent"] == preedit.HEADLINE_Y and head["box"]
+    assert head["end"] <= preedit.TITLE_SECONDS + 0.01 and head["y_percent"] == preedit.HEADLINE_Y and not head["box"]
     assert e["end"] - e["start"] >= 25
 
 
@@ -393,8 +393,7 @@ def test_a_learned_style_changes_how_clips_are_cut():
             "headline_seconds": 8.0, "sfx_rate": 0.0}
     e = preedit.apply({"start": 0.0, "end": 70.0, "texts": []}, words, db, "kai lost it", sound=True, hook=True, style=mine)
     assert 27 <= e["end"] - e["start"] <= 33 and not e.get("hook") and not e.get("sounds") and e["captions"] is False
-    head = next(x for x in e["texts"] if x.get("headline"))  # nearly all of yours have one: so does this one, for 8 s
-    assert head["end"] == 8.0
+    assert not any(x.get("headline") for x in e["texts"])  # even if yours usually have one: only bizarre clips get one
 
 
 def test_clips_sent_to_the_inbox_are_learned_from(ctx, tmp_path, monkeypatch):
@@ -675,7 +674,7 @@ def test_purge_deletes_clips_that_fail_the_rules_and_fixes_name_colon_headlines(
         bad.grade = {"score": 50, "screen": {"pass": False, "reasons": ["no payoff"]}}
         nsfw.safety = {"status": "fail", "flags": [{"level": "fail", "reason": "nudity"}]}
         ok.grade, ok.title = {"score": 70, "screen": {"pass": True}}, "lacy: “he sold my sword”"
-    assert ctx.pipeline.purge_failing() == {"deleted": 2, "retitled": 1, "retagged": 0}
+    assert ctx.pipeline.purge_failing() == {"deleted": 2, "retitled": 1, "retagged": 0, "unboxed": 0}
     with ctx.db.session() as s:
         assert s.get(Clip, ids[0]) is None and s.get(Clip, ids[1]) is None and s.get(Clip, ids[2]).title == "“he sold my sword”"
 

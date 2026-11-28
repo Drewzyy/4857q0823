@@ -5,7 +5,7 @@ ear, November 2026). What they shared:
 - Length: seven of eight ran 18 to 28 seconds. Longer cuts are trimmed to the strongest stretch, kept whole
   around the loudest moment so the payoff lands.
 - They open on sound: the first sound comes within the first quarter second. Lead-in silence is cut.
-- One headline at the top, in dark text on a white box, in plain sentence case, for the opening seconds only
+- Most clips have no headline; a bizarre one gets one at the top, white text with a dark outline (no box), in plain sentence case, for the opening seconds only
   (it says what's happening, then gets out of the way of the picture):
   "Lacy couldn't believe Dani from Outside drank a random person's drink 😭". Third person, names the
   streamer, says what happens without giving away the payoff, and ends on one or two emoji.
@@ -267,13 +267,12 @@ def apply(edit: dict, words: list, db: np.ndarray | None, headline_text: str, qu
     # the clip, shown up front as the reason to keep watching. A summary that fits any clip ("kai had a moment") or a
     # line the clip opens on anyway is left off the picture and kept for the post's caption.
     said = titles.said_at(words, headline_text) if headline_text and quote else None
-    usual = style["headline_rate"] if style else None  # how often your clips have one
     if "headline" in force and not named:
         headline_text = headline_text if force["headline"] else ""
-    elif named or (usual is not None and usual >= 0.6):
-        pass  # a campaign wants a name on the video, or nearly all of yours have a headline
-    elif (usual is not None and usual < 0.3) or not (said is not None and said - a > HEADLINE_LEAD):
-        headline_text = ""
+    elif named:
+        pass  # a campaign wants a name on the video
+    elif not (said is not None and said - a > HEADLINE_LEAD and titles._mood(" ".join(w.text for w in words)) == "shock"):
+        headline_text = ""  # you asked: most clips have none, only the truly bizarre ones (a shock line said later on)
     e["hide_title"] = True  # the page's own title style stays off too: the headline or nothing
     if headline_text:
         stacked = e.get("layout") == "stacked" and e.get("cam")
@@ -281,7 +280,7 @@ def apply(edit: dict, words: list, db: np.ndarray | None, headline_text: str, qu
         # gaming clips do), for the opening seconds only: a line across the picture for the whole clip covers it.
         y = round(CAM_SHARE * 100) if stacked else HEADLINE_Y
         texts.insert(0, {"text": headline_text[:200], "start": 0, "end": round(min(b - a, title_for) + HOOK_MAX, 2), "y_percent": y,
-                         "size": HEADLINE_SIZE, "color": "#141414", "font": "poppins", "all_caps": True, "outline": 0, "box": True, "headline": True})
+                         "size": HEADLINE_SIZE, "color": "#FFFFFF", "font": "poppins", "all_caps": True, "outline": 6, "box": False, "headline": True})
     if sound and not e.get("sounds"):
         pick = auto_sound(db, a, b, " ".join(w.text for w in words))
         if pick:

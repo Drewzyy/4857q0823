@@ -37,15 +37,17 @@ def state(s: Session) -> dict:
     return dict(r.value) if r else {"best": {}, "results": {}, "updated": None}
 
 
-def pick(s: Session, rng: random.Random | None = None) -> dict:
+def pick(s: Session, rng: random.Random | None = None, skip: tuple = ()) -> dict:
     """What a new clip must do: the best so far for each choice that's been decided (the rest are left to your
     style and Vyral's usual), except that sometimes one choice tries another option. The clip then records what it
-    actually got (preedit.apply), which is what's compared."""
+    actually got (preedit.apply), which is what's compared. skip: choices you've decided yourself (headline: only
+    on bizarre clips), never tried either way."""
     rng = rng or random.Random()
     best = state(s).get("best", {})
-    force = {k: best[k] for k in KNOBS if k in best}
+    knobs = [k for k in KNOBS if k not in skip]
+    force = {k: best[k] for k in knobs if k in best}
     if rng.random() < EXPLORE:
-        knob = rng.choice(list(KNOBS))
+        knob = rng.choice(knobs)
         force[knob] = rng.choice([o for o in KNOBS[knob] if o != best.get(knob, KNOBS[knob][0] if knob == "length" else None)])
         force["exploring"] = knob
     return force

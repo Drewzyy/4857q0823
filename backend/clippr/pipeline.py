@@ -777,7 +777,7 @@ class Pipeline:
             title, quote = titles.make_title(words, creator_name, preedit.peak_moment(db, 0, dur), rules["overlay_mentions"])
             with self.ctx.db.session() as s:
                 min_s, max_s, mine = lengths(s, rules)
-                force = {**tuner.pick(s), **obsidian.force(s)}  # your Obsidian rules win; the best choices so far, or one being tried (self-improving: tuner.py)
+                force = {**tuner.pick(s, skip=('headline',)), **obsidian.force(s)}  # your Obsidian rules win; the best choices so far, or one being tried (self-improving: tuner.py)
             framing = preedit.apply(framing, words, db, title, quote, proc.sound_effects == "auto", proc.auto_sound, proc.hook_first,
                                     min_s, max_s, named=bool(rules["overlay_mentions"]), style=mine, force=force,
                                     talk=deadair.speech(source, start, dur), scenes=self._scenes(source, start))
@@ -860,7 +860,30 @@ class Pipeline:
                 fixed += [o.id for o in outs]
             if fixed:
                 self.ctx.jobs.enqueue("clip.rerender", {"output_ids": fixed}, max_attempts=1, session=s)
-        return {"deleted": n, "retitled": len(fixed), "retagged": self._drop_other_streamer_tags()}
+        return {"deleted": n, "retitled": len(fixed), "retagged": self._drop_other_streamer_tags(), "unboxed": self._unbox_headlines()}
+
+    def _unbox_headlines(self) -> int:
+        """Clips not posted yet lose the white-box headline: gone unless the clip is bizarre (a shock moment), then
+        white text with an outline instead. Re-rendered."""
+        redo = []
+        with self.ctx.db.session() as s:
+            for clip in s.scalars(select(Clip).where(Clip.status == "ready")).unique():
+                texts = (clip.edit or {}).get("texts") or []
+                if not any(x.get("box") for x in texts):
+                    continue
+                outs = [o for o in s.scalars(select(ClipOutput).where(ClipOutput.clip_id == clip.id)) if o.status == "ready" and not o.post_url]
+                if not outs:
+                    continue
+                keep = titles._mood(" ".join(w.get("text", "") for w in clip.words or [])) == "shock"
+                new = [{**x, "box": False, "color": "#FFFFFF", "outline": 6} if x.get("box") else x for x in texts if keep or not x.get("box")]
+                clip.edit = {**clip.edit, "texts": new}
+                for o in outs:
+                    o.render_state, o.render_error = "rendering", None
+                redo += [o.id for o in outs]
+            s.flush()
+            if redo:
+                self.ctx.jobs.enqueue("clip.rerender", {"output_ids": redo}, max_attempts=1, session=s)
+        return len(redo)
 
     def _drop_other_streamer_tags(self) -> int:
         """Takes another streamer's hashtag (#lacy learned from an example) out of the captions of videos not posted yet."""
@@ -1252,7 +1275,7 @@ class Pipeline:
                                                                        known_names(s, fixes))]
             rules = campaigns.clip_rules_of(s, clip)
             min_s, max_s, mine = lengths(s, rules)
-            force = {**tuner.pick(s), **obsidian.force(s)}
+            force = {**tuner.pick(s, skip=('headline',)), **obsidian.force(s)}
             words = [Word(w["start"] - (e["start"] - base), w["end"] - (e["start"] - base), w["text"]) for w in clip.words or []]
             source = Path(clip.source_path)
             ref = clip.reference
