@@ -5,11 +5,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
+import httpx
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from .. import mcp, posting, screen, style, tuner
+from .. import companion, events, mcp, notify, posting, screen, style, tuner
 from .deps import ApiError, ctx, db
 from .system import load_settings
 
@@ -51,6 +52,66 @@ def restart(c=Depends(ctx)):
     if c.mcp:
         c.mcp.restart()
     return c.mcp.state() if c.mcp else {}
+
+
+def _tailscale_ip() -> str | None:
+    """This computer's Tailscale address from the tailscale CLI, when it's installed; else None (copy it from the app)."""
+    import shutil
+    import subprocess
+    exe = shutil.which("tailscale") or next((p for p in ("/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                                                         r"C:\Program Files\Tailscale\tailscale.exe") if Path(p).exists()), None)
+    if not exe:
+        return None
+    try:
+        out = subprocess.run([exe, "ip", "-4"], capture_output=True, text=True, timeout=3).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out[0] if out else None
+
+
+def _phone(c, s: Session) -> dict:
+    cfg = load_settings(s).posting
+    key = companion.phone_key(c)
+    return {"link": f"http://{cfg.mcp_host}:{cfg.mcp_port}/m/{key}" if key else None, "on_tailscale": cfg.mcp_host != "127.0.0.1",
+            "bridge_host": cfg.mcp_host, "tailscale_ip": _tailscale_ip(), "bridge_on": cfg.mcp_enabled}
+
+
+@router.get("/phone")
+def phone(c=Depends(ctx), s: Session = Depends(db)):
+    """Settings > Muse & posting > Review on your phone."""
+    return _phone(c, s)
+
+
+@router.post("/phone/new")
+def phone_new(c=Depends(ctx), s: Session = Depends(db)):
+    """A new phone link; the old one stops working."""
+    companion.phone_key(c, new=True)
+    return _phone(c, s)
+
+
+@router.delete("/phone")
+def phone_revoke(c=Depends(ctx), s: Session = Depends(db)):
+    companion.phone_revoke(c)
+    return _phone(c, s)
+
+
+@router.post("/phone/discord")
+def phone_discord(c=Depends(ctx), s: Session = Depends(db)):
+    """Posts the link to your Discord, to open it on your phone."""
+    link = _phone(c, s)["link"]
+    hook = events.webhook_for(c.secrets, "approvals")
+    if not link:
+        raise ApiError(409, "no_link", "Make a phone link first")
+    if not hook:
+        raise ApiError(409, "no_webhook", "Add a Discord webhook in Settings > Notifications first")
+    try:
+        with httpx.Client(timeout=15) as http:
+            notify.send(http, hook, {"content": f"📱 Review Vyral clips on your phone: {link}"})
+    except notify.NotifyError as e:
+        raise ApiError(502, "discord_error", str(e))
+    except httpx.HTTPError:
+        raise ApiError(502, "network", "Couldn't reach Discord. Check your internet connection.")
+    return {"ok": True}
 
 
 @router.get("/learned")

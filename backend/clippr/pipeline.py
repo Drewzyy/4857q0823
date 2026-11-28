@@ -19,7 +19,7 @@ from typing import Any, Callable
 from sqlalchemy.orm import object_session
 from sqlalchemy import delete, func, select
 
-from . import campaigns, content, describe, events, files, grade, identify, moments, notify, obsidian, posting, preedit, safety, screen, style, titles, tuner
+from . import campaigns, companion, content, describe, events, files, grade, identify, moments, notify, obsidian, posting, preedit, safety, screen, style, titles, tuner
 from .api.system import load_settings
 from .audit import audit
 from .fetch import MONITORABLE, FetchError, RemotePost, RemoteVod
@@ -512,7 +512,8 @@ class Pipeline:
             tier = f" [{graded['tier']} tier, {graded['score']}/100]" if graded else ""
             events.emit(self.ctx, "approvals", f"Clip ready to upload: {clip_title}{tier}", body=f"{creator_name}, {len(dest_info)} page(s)",
                         dedupe_key=f"ready:{rid}:{clip_id}", data={"clip_id": clip_id},
-                        discord=notify.ready_message(clip_title, creator_name, [(p, n, h) for _, p, n, h, _ in dest_info], graded))
+                        discord=notify.ready_message(clip_title, creator_name, [(p, n, h) for _, p, n, h, _ in dest_info], graded,
+                                                             companion.phone_link(self.ctx)))
             return {"status": "ready", "outputs": len(dest_info)}
         except FetchError as e:
             self._set(rid, "failed", f"Download problem: {e}")

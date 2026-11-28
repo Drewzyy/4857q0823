@@ -58,6 +58,7 @@ export interface AppSettings {
   obsidian: { vault: string };
   posting: { auto_post_kill_switch: boolean; open_sites_on_start: boolean; chrome_profiles: string[]; mcp_enabled: boolean; mcp_host: string; mcp_port: number; min_virality: number; spacing_minutes: number; per_streamer_day: number; post_from: number; post_until: number };
 }
+export interface PhoneReview { link: string | null; on_tailscale: boolean; bridge_host: string; tailscale_ip: string | null; bridge_on: boolean }
 export interface Bridge { mcp: { running: boolean; port: number | null; error: string | null; enabled: boolean; url: string; host: string; token: string } }
 export interface RefPost {
   queue_position?: number | null;
@@ -248,6 +249,10 @@ export const api = {
   storageLocation: () => request<{ data_dir: string; disk_free_bytes: number; pending: string | null; error: string | null; env_override: boolean }>("GET", "/storage/location"),
   moveData: (path: string) => request<{ ok: true; path: string }>("POST", "/storage/move", { path }),
   pickFolder: () => request<{ path: string | null }>("POST", "/pick-folder"),
+  phone: () => request<PhoneReview>("GET", "/phone"),
+  newPhoneLink: () => request<PhoneReview>("POST", "/phone/new"),
+  revokePhoneLink: () => request<PhoneReview>("DELETE", "/phone"),
+  sendPhoneLink: () => request<{ ok: true }>("POST", "/phone/discord"),
   restartBridge: () => request<Bridge["mcp"]>("POST", "/bridge/restart"),
   review: (oid: number, b: { decision: "approve" | "reject"; reason?: string; watched?: boolean; caption?: string }) =>
     request<{ review: string; message: string | null }>("POST", `/outputs/${oid}/review`, b),

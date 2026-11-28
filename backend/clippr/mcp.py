@@ -426,6 +426,58 @@ def handle(ctx, msg: dict) -> dict | None:
     return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Unknown method {method}"}}
 
 
+# ---- the phone review page (/m/<key>): the same queue as the app's Ready page, reviewed from your phone ----
+
+def phone_queue(ctx) -> list[dict]:
+    """Videos waiting for your review (held-back and quarantined clips are never in it), best grade first, then newest."""
+    with ctx.db.session() as s:
+        items = []
+        for c in _clips(s, lambda o: o.status == "ready" and o.review == "pending" and o.render_state == "ready"):
+            e = s.get(Clip, c["clip_id"]).edit or {}
+            for o in c["outputs"]:
+                if not o["file_exists"]:
+                    continue
+                d = o["destination"] or {}
+                items.append({"oid": o["output_id"], "page": d.get("name") or d.get("handle") or o["platform"], "platform": o["platform"],
+                              "title": c["title"] or "", "caption": o["caption"] or "", "score": c["virality_score"], "tier": c["virality_tier"],
+                              "file": o["file_path"], "clip_id": c["clip_id"], "length": float(e.get("end", 0)) - float(e.get("start", 0)),
+                              "created": c["created_at"] or ""})
+        items.sort(key=lambda i: i["created"], reverse=True)
+        items.sort(key=lambda i: i["score"] or 0, reverse=True)
+        return items
+
+
+def phone_trim(ctx, oid: int, cut_start: float, cut_end: float) -> None:
+    """Shortens the clip from either end (the editor's own save: validated there) and re-renders every page of it."""
+    with ctx.db.session() as s:
+        o = s.get(ClipOutput, oid)
+        c = s.get(Clip, o.clip_id) if o else None
+        if not c or not c.edit:
+            raise ToolError("That video is gone")
+        if (c.safety or {}).get("status") == "fail":
+            raise ToolError("Quarantined clips can't be edited back into review")
+        if cut_start < 0 or cut_end < 0:
+            raise ToolError("Cuts can't be negative")
+        e = ClipEdit.model_validate({"video_height": 0, **c.edit}).model_dump()
+        e["start"], e["end"] = e["start"] + cut_start, e["end"] - cut_end
+        try:
+            apply_edit(s, ctx.jobs, c, ClipEdit.model_validate(e), by="you")
+        except Exception as err:
+            raise ToolError(getattr(err, "message", str(err)))
+
+
+PHONE_JS = """
+document.querySelectorAll('.card').forEach(function(card){
+  var v=card.querySelector('video'),f=card.querySelector('.approve'),b=f.querySelector('button'),h=f.querySelector('.hint');
+  function seen(){f.watched.value='1';b.disabled=false;h.textContent='Watched';}
+  v.addEventListener('ended',seen);
+  v.addEventListener('timeupdate',function(){if(v.duration&&v.currentTime/v.duration>0.8)seen();});
+  card.querySelectorAll('input[type=range]').forEach(function(r){var o=card.querySelector('[data-for='+r.name+']');
+    r.addEventListener('input',function(){o.textContent=(+r.value).toFixed(1)+' s';});});
+});
+"""
+
+
 def create_app(ctx) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -547,7 +599,14 @@ def create_app(ctx) -> FastAPI:
             f"<title>{html.escape(title)}</title><style>body{{font:16px system-ui;margin:0;padding:20px;background:#0e0e12;color:#eee}}"
             "img{width:100%;max-width:360px;border-radius:12px;display:block;margin:12px auto}pre{white-space:pre-wrap;background:#1b1b22;"
             "padding:12px;border-radius:10px;font:14px system-ui}button{width:100%;padding:18px;font:700 18px system-ui;border:0;"
-            "border-radius:12px;background:#fe2c55;color:#fff;margin-top:12px}.muted{color:#999;font-size:13px}</style></head>"
+            "border-radius:12px;background:#fe2c55;color:#fff;margin-top:12px}.muted{color:#999;font-size:13px}"
+            "button:disabled{opacity:.4}button.no{background:#333}button.alt{background:#3a3a4a}video{width:100%;max-height:70vh;"
+            "border-radius:12px;background:#000}textarea{width:100%;box-sizing:border-box;background:#1b1b22;color:#eee;border:1px solid #333;"
+            "border-radius:10px;padding:10px;font:15px system-ui;margin-top:8px}.card{background:#15151b;border-radius:14px;padding:14px;"
+            "margin:14px 0}.row{display:flex;gap:8px;align-items:center}.logo{width:32px;height:32px;border-radius:50%;background:#8b5cf6;"
+            "display:grid;place-items:center;font-weight:700}.grade{margin-left:auto;background:#3fb67a;color:#000;border-radius:8px;"
+            "padding:2px 8px;font-weight:700}.msg{background:#2a2a35;padding:10px;border-radius:10px}label{display:block;margin-top:10px}"
+            "input[type=range]{width:100%}summary{margin-top:12px;color:#bbb}a{color:#8b5cf6}</style></head>"
             f"<body>{body}</body></html>", headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
     def host_ok(request: Request) -> bool:
@@ -604,6 +663,114 @@ def create_app(ctx) -> FastAPI:
         except (KeyError, ValueError, TypeError) as e:
             return JSONResponse({"error": str(e)}, status_code=422)
         return JSONResponse(out)
+
+    # ---- reviewing from your phone: /m/<key> (Settings > Muse & posting makes the key; no cookies, the link is the key) ----
+    import time
+    from urllib.parse import parse_qs, quote
+    bad_keys: dict[str, list[float]] = {}  # client address -> times of wrong keys in the last 10 minutes
+    played: set[int] = set()  # videos streamed to the phone page: approving needs one (with the page's own watched flag)
+
+    def phone_gate(request: Request, key: str) -> Response | None:
+        if not host_ok(request):
+            return JSONResponse({"error": "Forbidden host"}, status_code=421)
+        ip, now = request.client.host if request.client else "?", time.monotonic()
+        recent = bad_keys[ip] = [t for t in bad_keys.get(ip, []) if now - t < 600]
+        if len(recent) >= 10:
+            return Response("Too many wrong links. Try again in 10 minutes.", status_code=429)
+        if not companion.phone_ok(ctx, key):
+            recent.append(now)
+            return phone_page("Vyral", "<h2>This link doesn't work</h2><p class=muted>It was revoked or replaced. "
+                              "Get the current one in Vyral: Settings, Muse &amp; posting, Review on your phone.</p>")
+        return None
+
+    async def form(request: Request) -> dict[str, str]:
+        return {k: v[0] for k, v in parse_qs((await request.body()).decode("utf-8", "replace"), keep_blank_values=True).items()}
+
+    def back(key: str, msg: str) -> Response:
+        return Response(status_code=303, headers={"Location": f"/m/{quote(key)}?msg={quote(msg)}", "Cache-Control": "no-store"})
+
+    @app.get("/m/{key}")
+    async def phone_review(key: str, request: Request):
+        if (bad := phone_gate(request, key)):
+            return bad
+        items = await run_in_threadpool(phone_queue, ctx)
+        e, k = html.escape, html.escape(quote(key))
+        msg = request.query_params.get("msg")
+        cards = []
+        for i in items:
+            oid, cut = i["oid"], max(0.0, round(i["length"] - 1, 1))
+            grade = f"<span class=grade>{e(str(i['tier']))} {e(str(i['score']))}</span>" if i["score"] is not None else ""
+            cards.append(
+                f"<div class=card><div class=row><span class=logo>{e((i['page'] or '?')[0].upper())}</span><b>{e(i['page'])}</b>"
+                f"<span class=muted>{e(i['platform'])}</span>{grade}</div><p>{e(i['title'])}</p>"
+                f"<video src='/m/{k}/video/{oid}' controls playsinline preload=metadata></video>"
+                f"<form class=approve method=post action='/m/{k}/approve/{oid}'><p class=muted>Caption</p>"
+                f"<textarea name=caption rows=4 maxlength=2200>{e(i['caption'])}</textarea><input type=hidden name=watched value=0>"
+                "<button type=submit class=go disabled>Approve and post now</button><p class='muted hint'>Watch it first (to the end, or most of it)</p></form>"
+                f"<form method=post action='/m/{k}/reject/{oid}'><textarea name=note rows=2 maxlength=500 placeholder='Why not? (teaches the screener)'></textarea>"
+                "<button type=submit class=no>Reject</button></form>"
+                f"<details><summary>Trim</summary><form method=post action='/m/{k}/trim/{oid}'>"
+                f"<label>Cut from the start <span data-for=cut_start>0.0 s</span><input type=range name=cut_start min=0 max={cut} step=0.1 value=0></label>"
+                f"<label>Cut from the end <span data-for=cut_end>0.0 s</span><input type=range name=cut_end min=0 max={cut} step=0.1 value=0></label>"
+                "<button type=submit class=alt>Trim and re-render</button><p class=muted>It comes back here when the new version is ready.</p></form></details></div>")
+        body = (f"<h2>Review ({len(items)})</h2>" + (f"<p class=msg>{e(msg)}</p>" if msg else "")
+                + ("".join(cards) or "<p class=muted>Nothing waiting for review.</p>")
+                + f"<p><a href='/m/{k}'>Refresh</a></p><script>{PHONE_JS}</script>")
+        return phone_page("Vyral review", body)
+
+    @app.get("/m/{key}/video/{oid}")
+    async def phone_video(key: str, oid: int, request: Request):
+        if (bad := phone_gate(request, key)):
+            return bad
+        item = next((i for i in await run_in_threadpool(phone_queue, ctx) if i["oid"] == oid), None)
+        if not item:
+            return Response(status_code=404)
+        played.add(oid)
+        from fastapi.responses import FileResponse
+        return FileResponse(item["file"], media_type="video/mp4", headers={"Cache-Control": "no-store"})  # answers Range requests (206)
+
+    @app.post("/m/{key}/approve/{oid}")
+    async def phone_approve(key: str, oid: int, request: Request):
+        if (bad := phone_gate(request, key)):
+            return bad
+        f = await form(request)
+        if f.get("watched") != "1" or oid not in played:
+            return back(key, "Watch the video before approving")
+        def go():
+            with ctx.db.session() as s:
+                o = posting.approve(s, oid, "you", watched=True, caption=f.get("caption"))
+                return (o.destination.display_name or o.destination.handle) if o.destination else o.platform
+        try:
+            page = await run_in_threadpool(go)
+        except posting.PostingError as err:
+            return back(key, str(err))
+        return back(key, f"Posting now to {page}")
+
+    @app.post("/m/{key}/reject/{oid}")
+    async def phone_reject(key: str, oid: int, request: Request):
+        if (bad := phone_gate(request, key)):
+            return bad
+        note = (await form(request)).get("note", "").strip() or "Rejected"
+        def no():
+            with ctx.db.session() as s:
+                posting.reject(s, oid, "you", note)
+        try:
+            await run_in_threadpool(no)
+        except posting.PostingError as err:
+            return back(key, str(err))
+        return back(key, "Rejected. Vyral learns from your note.")
+
+    @app.post("/m/{key}/trim/{oid}")
+    async def phone_trim_route(key: str, oid: int, request: Request):
+        if (bad := phone_gate(request, key)):
+            return bad
+        f = await form(request)
+        try:
+            await run_in_threadpool(phone_trim, ctx, oid, float(f.get("cut_start") or 0), float(f.get("cut_end") or 0))
+        except (ToolError, ValueError) as err:
+            return back(key, str(err))
+        played.discard(oid)
+        return back(key, "Trimmed: re-rendering")
 
     return app
 

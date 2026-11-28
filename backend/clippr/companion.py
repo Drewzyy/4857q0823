@@ -250,6 +250,53 @@ def go_page(ctx, oid: int) -> dict | None:
                 "title": clip.title if clip else "", "caption": o.description, "thumb": bool(o.file_path) and o.file_path}
 
 
+# ---- reviewing from your phone: one long-lived link to the review queue (/m/<key> on the bridge, over Tailscale) ----
+PHONE_KEY_FILE = "phone-key"  # in the data folder, readable by your user only, like the bridge token: the Discord ping needs the link
+
+
+def _phone_path(ctx):
+    return ctx.config.data_dir / PHONE_KEY_FILE
+
+
+def phone_key(ctx, new: bool = False) -> str | None:
+    """The phone review key, or None when there is none (revoked or never made). new=True replaces it."""
+    import os
+    import secrets
+    path = _phone_path(ctx)
+    if not new:
+        try:
+            return path.read_text().strip() or None
+        except OSError:
+            return None
+    key = secrets.token_urlsafe(32)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(key)
+    return key
+
+
+def phone_revoke(ctx) -> None:
+    _phone_path(ctx).unlink(missing_ok=True)
+
+
+def phone_ok(ctx, key: str) -> bool:
+    import hashlib
+    import hmac
+    real = phone_key(ctx)
+    return bool(real) and hmac.compare_digest(hashlib.sha256(real.encode()).digest(), hashlib.sha256(key.encode()).digest())
+
+
+def phone_link(ctx) -> str | None:
+    """http://<Tailscale address>:<port>/m/<key>, only when the bridge is on Tailscale (a phone can't reach 127.0.0.1)
+    and a key exists."""
+    host, port = getattr(ctx.mcp, "host", None), getattr(ctx.mcp, "port", None)
+    key = phone_key(ctx)
+    if not host or host == "127.0.0.1" or not port or not key:
+        return None
+    return f"http://{host}:{port}/m/{key}"
+
+
 def accounts(s: Session) -> list[dict]:
     """Your enabled pages on the sites the extension posts to, for its Accounts list (who should be signed in where)."""
     from .models import DestinationAccount

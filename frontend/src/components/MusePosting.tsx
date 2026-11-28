@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bot, Copy, ShieldAlert } from "lucide-react";
+import { Bot, Copy, ShieldAlert, Smartphone } from "lucide-react";
 import { api, type AppSettings } from "../lib/api";
 import { ErrorNote, Loading, Toggle, useToast } from "./ui";
 
@@ -70,6 +70,8 @@ export function MusePosting() {
             <button className="btn sm" onClick={() => { void navigator.clipboard.writeText(b.mcp.token); toast("ok", "Token copied"); }}><Copy size={13} />Copy token</button></div></div>
       </div>
 
+      <PhoneReviewCard />
+
       <div className="card stack">
         <div className="row"><ShieldAlert size={16} /><h2>Posting rules</h2></div>
         <label className="check"><input type="checkbox" checked={s.posting.auto_post_kill_switch} onChange={(e) => P({ auto_post_kill_switch: e.target.checked })} />
@@ -104,6 +106,44 @@ export function MusePosting() {
         ))}
       </div>
       <div className="row"><span className="spacer" /><button className="btn primary" disabled={!dirty || busy} onClick={save}>Save</button></div>
+    </div>
+  );
+}
+
+/** Review on your phone: a private link to the review queue on the bridge, over Tailscale. */
+function PhoneReviewCard() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const phone = useQuery({ queryKey: ["phone"], queryFn: api.phone });
+  const [busy, setBusy] = useState(false);
+  if (!phone.data) return phone.error ? <ErrorNote error={phone.error} /> : <Loading />;
+  const p = phone.data;
+  const run = async (f: () => Promise<unknown>, ok: string) => {
+    setBusy(true);
+    try { const r = await f(); if (r && typeof r === "object" && "link" in r) qc.setQueryData(["phone"], r); toast("ok", ok); }
+    catch (e) { toast("err", e instanceof Error ? e.message : String(e)); } finally { setBusy(false); }
+  };
+  return (
+    <div className="card stack">
+      <div className="row"><Smartphone size={16} /><h2>Review on your phone</h2></div>
+      <p className="small faint" style={{ marginTop: 0 }}>Watch, fix the caption, trim, approve or reject waiting clips from your phone, anywhere.
+        Approving there posts right away through the extension on this computer, so leave Vyral and Chrome open here.</p>
+      <ol className="small" style={{ margin: 0, paddingLeft: 18 }}>
+        <li>Install Tailscale on your phone and sign in with the same Tailscale account as this computer.</li>
+        <li>Above, set Listen on to My Tailscale address: {p.tailscale_ip ? <b>{p.tailscale_ip}</b> : "copy this computer's 100.x address from the Tailscale app"}, then Save.</li>
+        <li>Make a link below, send it to your phone (Discord or copy), and open it there.</li>
+        <li>In Safari or Chrome on the phone, use Share, then Add to Home Screen.</li>
+      </ol>
+      {!p.on_tailscale && <div className="banner warn small">The bridge listens on this computer only, so your phone can't open the link yet (step 2).</div>}
+      {!p.bridge_on && <div className="banner warn small">The bridge is off: turn it on above.</div>}
+      {p.link && <div className="row"><code className="mono small" style={{ wordBreak: "break-all" }}>{p.link}</code>
+        <button className="btn ghost icon" aria-label="Copy phone link" onClick={() => { void navigator.clipboard.writeText(p.link!); toast("ok", "Link copied"); }}><Copy size={13} /></button></div>}
+      <div className="row wrap" style={{ gap: 8 }}>
+        <button className="btn sm" disabled={busy} onClick={() => run(api.newPhoneLink, "New link made; the old one no longer works")}>{p.link ? "New link" : "Make a link"}</button>
+        {p.link && <button className="btn sm" disabled={busy} onClick={() => run(api.sendPhoneLink, "Sent to Discord")}>Send to Discord</button>}
+        {p.link && <button className="btn sm" disabled={busy} onClick={() => run(api.revokePhoneLink, "Link revoked")}>Revoke</button>}
+      </div>
+      <p className="hint">Anyone with the link can review your clips, so keep it to yourself. It works only through your Tailscale network, until you revoke it.</p>
     </div>
   );
 }
