@@ -675,7 +675,7 @@ def test_purge_deletes_clips_that_fail_the_rules_and_fixes_name_colon_headlines(
         bad.grade = {"score": 50, "screen": {"pass": False, "reasons": ["no payoff"]}}
         nsfw.safety = {"status": "fail", "flags": [{"level": "fail", "reason": "nudity"}]}
         ok.grade, ok.title = {"score": 70, "screen": {"pass": True}}, "lacy: “he sold my sword”"
-    assert ctx.pipeline.purge_failing() == {"deleted": 2, "retitled": 1}
+    assert ctx.pipeline.purge_failing() == {"deleted": 2, "retitled": 1, "retagged": 0}
     with ctx.db.session() as s:
         assert s.get(Clip, ids[0]) is None and s.get(Clip, ids[1]) is None and s.get(Clip, ids[2]).title == "“he sold my sword”"
 
@@ -801,3 +801,28 @@ def test_approve_says_posting_now_and_the_uploaded_list_feeds_the_ping(ctx, clie
     client.patch(f"/api/outputs/{oid}", json={"status": "uploaded"})
     up = client.get("/api/clips?status=uploaded").json()[0]["outputs"][0]
     assert up["status"] == "uploaded" and up["destination"]["display_name"] == "My page"
+
+
+def test_another_streamers_hashtag_learned_from_an_example_is_left_out(ctx, tmp_path):
+    from clippr.models import Creator
+    from clippr.pipeline import with_tags
+    ids = _clip(ctx, tmp_path, n=1)
+    with ctx.db.session() as s:
+        s.add(Creator(name="Lacy", clip_permission=True))
+        kai = Creator(name="Kai", clip_permission=True)
+        s.add(kai)
+        s.flush()
+        s.get(Clip, ids[0]).creator_id = kai.id
+        o = s.scalars(select(ClipOutput).where(ClipOutput.clip_id == ids[0])).one()
+        o.description = "@kai #kai #lacy #fyp #funny"
+    with ctx.db.session() as s:
+        assert ctx.pipeline._drop_other_streamer_tags() == 1
+    with ctx.db.session() as s:
+        assert s.scalars(select(ClipOutput).where(ClipOutput.clip_id == ids[0])).one().description == "@kai #kai #fyp #funny"
+        from clippr import style
+        style_current = style.current
+        style.current = lambda _s: {"hashtags": ["#lacy", "#gaming"]}
+        try:
+            assert with_tags(s, {})["learned_tags"] == ["#gaming"]
+        finally:
+            style.current = style_current

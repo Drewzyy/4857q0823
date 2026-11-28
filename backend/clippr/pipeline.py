@@ -860,7 +860,20 @@ class Pipeline:
                 fixed += [o.id for o in outs]
             if fixed:
                 self.ctx.jobs.enqueue("clip.rerender", {"output_ids": fixed}, max_attempts=1, session=s)
-        return {"deleted": n, "retitled": len(fixed)}
+        return {"deleted": n, "retitled": len(fixed), "retagged": self._drop_other_streamer_tags()}
+
+    def _drop_other_streamer_tags(self) -> int:
+        """Takes another streamer's hashtag (#lacy learned from an example) out of the captions of videos not posted yet."""
+        n = 0
+        with self.ctx.db.session() as s:
+            for o in s.scalars(select(ClipOutput).where(ClipOutput.status == "ready", ClipOutput.post_url.is_(None))).unique():
+                clip = s.get(Clip, o.clip_id)
+                own = {re.sub(r"[^a-z0-9]", "", x.lower()) for x in ([clip.creator.name, streamer_handle(clip.creator)] if clip and clip.creator else []) if x}
+                new = re.sub(r"[ \t]*#(\w+)", lambda m: m.group(0) if re.sub(r"[^a-z0-9]", "", m.group(1).lower()) in own
+                             or not is_streamer_tag(s, m.group(1)) else "", o.description or "")
+                if new != o.description:
+                    o.description, n = new, n + 1
+        return n
 
     def _transcribe(self, source: Path, start: float, dur: float, work: Path, hints: list[str]) -> tuple[list[Word], str]:
         """Words spoken in the clip, timed from the clip's start. Captions are skipped (with a note) if this fails.
@@ -1671,9 +1684,18 @@ def known_names(s, fixes: list[str] = ()) -> list[str]:
 
 
 def with_tags(s, page_settings: dict) -> dict:
-    """A page's settings plus the hashtags your own clips use most (style.py), for its captions."""
+    """A page's settings plus the hashtags your own clips use most (style.py), for its captions. A streamer's name
+    learned from your examples (#lacy from a Lacy clip) is left out: each clip gets its own streamer's tag."""
     mine = style.current(s)
-    return {**page_settings, "learned_tags": mine.get("hashtags") or []} if mine else page_settings
+    if not mine:
+        return page_settings
+    return {**page_settings, "learned_tags": [t for t in mine.get("hashtags") or [] if not is_streamer_tag(s, t)]}
+
+
+def is_streamer_tag(s, tag: str) -> bool:
+    """True if this hashtag is one of your streamers' names or channels (#lacy, #jasontheween)."""
+    key = re.sub(r"[^a-z0-9]", "", tag.lower())
+    return bool(key) and any(re.sub(r"[^a-z0-9]", "", n.lower()) == key for n in known_names(s))
 
 
 def lengths(s, rules: dict) -> tuple[float, float, dict | None]:
