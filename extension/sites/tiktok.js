@@ -1,7 +1,12 @@
 // TikTok Studio's upload page: the video, the caption, then Post (pressed by you, or by Auto-post).
 Vyral.run(async (job, cfg) => {
+  // Slow and one step at a time, like a person: each step waits for TikTok to settle before the next.
   const input = await Vyral.waitFor(() => document.querySelector('input[type="file"][accept*="video"]'), 90000, "the upload box");
-  Vyral.putFile(input, await Vyral.video(job));
+  Vyral.banner("waiting for TikTok's upload page to finish loading…");
+  await Vyral.sleep(6000);
+  const file = await Vyral.video(job);
+  Vyral.banner("adding the video…");
+  Vyral.putFile(input, file);
   const editor = await Vyral.waitFor(() => document.querySelector(
     '[data-e2e="caption_container"] [contenteditable="true"], .public-DraftEditor-content[contenteditable="true"], div[contenteditable="true"]'),
   120000, "the caption box");
@@ -29,17 +34,24 @@ Vyral.run(async (job, cfg) => {
     [...document.querySelectorAll("*")].find((el) => el.children.length < 40 && /content check|copyright check/i.test(el.innerText || ""))?.innerText || "");
   const handleChecks = () => { const b = checksPopup(); if (b) { b.click(); calmSince = 0; } return !!b; };
   await Vyral.waitFor(() => { handleChecks(); return postButton() && uploaded() && !checking(); }, 15 * 60000, "the video to finish uploading and checking");
-  await Vyral.sleep(4000); // let the cover and the checks settle
+  Vyral.banner("video uploaded, letting TikTok finish…");
+  await Vyral.sleep(8000); // let the cover and the checks settle
   // The caption goes in only now: TikTok rebuilds the form while the video uploads, and typing during that is what
   // crashed it. The caption box may have been replaced, so it's looked up again.
   const box = document.querySelector('[data-e2e="caption_container"] [contenteditable="true"], .public-DraftEditor-content[contenteditable="true"]') || editor;
-  Vyral.paste(box, job.caption);
-  await Vyral.sleep(800);
+  Vyral.banner("adding the caption…");
+  const parts = (job.caption || "").split(/(?<=\s)/); // word by word, each pasted on its own with a short pause
+  for (let i = 0; i < parts.length; i++) {
+    Vyral.paste(box, parts[i], i === 0);
+    await Vyral.sleep(250 + Math.random() * 350);
+  }
+  await Vyral.sleep(1500);
   if (job.caption && !(box.innerText || "").includes(job.caption.slice(0, 20))) Vyral.type(box, job.caption); // paste ignored: type it (the form is settled now)
   await Vyral.sleep(500);
   document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); // close hashtag suggestions
   box.blur();
-  await Vyral.sleep(1500);
+  Vyral.banner("caption in, checking everything before Post…");
+  await Vyral.sleep(5000);
   const failed = () => {
     const box = [...document.querySelectorAll('[role="dialog"], [role="alert"], [class*="toast" i], [class*="modal" i]')]
       .find((el) => /something went wrong|try again|couldn'?t (post|upload)|failed/i.test(el.innerText || ""));

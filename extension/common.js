@@ -68,10 +68,11 @@ const Vyral = {
 
   // Pasted the way a person pastes: the site's own editor (React / Draft.js) inserts the text itself, so nothing
   // outside it changes its nodes (that crashes TikTok's form: "removeChild ... pageCrash").
-  paste(el, text) {
+  paste(el, text, replace = true) {
     el.focus();
     const sel = window.getSelection();
-    sel.selectAllChildren(el); // replaces what's there (TikTok puts the file name in first)
+    sel.selectAllChildren(el); // replace: what's there goes (TikTok puts the file name in first)
+    if (!replace) sel.collapseToEnd(); // add to the end
     const data = new DataTransfer();
     data.setData("text/plain", text);
     el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
