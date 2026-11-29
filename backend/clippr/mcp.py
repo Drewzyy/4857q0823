@@ -447,6 +447,15 @@ def phone_queue(ctx) -> list[dict]:
         return items
 
 
+def phone_clips(ctx) -> list[dict]:
+    """The queue one card per clip (a clip going to three pages is one video to watch), its pages listed in it."""
+    out: dict[int, dict] = {}
+    for i in phone_queue(ctx):
+        c = out.setdefault(i["clip_id"], {**i, "pages": []})
+        c["pages"].append({"oid": i["oid"], "page": i["page"], "platform": i["platform"], "caption": i["caption"]})
+    return list(out.values())
+
+
 def phone_trim(ctx, oid: int, cut_start: float, cut_end: float) -> None:
     """Shortens the clip from either end (the editor's own save: validated there) and re-renders every page of it."""
     with ctx.db.session() as s:
@@ -684,7 +693,8 @@ def create_app(ctx) -> FastAPI:
         return None
 
     async def form(request: Request) -> dict[str, str]:
-        return {k: v[0] for k, v in parse_qs((await request.body()).decode("utf-8", "replace"), keep_blank_values=True).items()}
+        return {k: ",".join(v) if k == "pages" else v[0]  # the ticked pages: all of them
+                for k, v in parse_qs((await request.body()).decode("utf-8", "replace"), keep_blank_values=True).items()}
 
     def back(key: str, msg: str) -> Response:
         return Response(status_code=303, headers={"Location": f"/m/{quote(key)}?msg={quote(msg)}", "Cache-Control": "no-store"})
@@ -693,19 +703,21 @@ def create_app(ctx) -> FastAPI:
     async def phone_review(key: str, request: Request):
         if (bad := phone_gate(request, key)):
             return bad
-        items = await run_in_threadpool(phone_queue, ctx)
+        items = await run_in_threadpool(phone_clips, ctx)
         e, k = html.escape, html.escape(quote(key))
         msg = request.query_params.get("msg")
         cards = []
         for i in items:
             oid, cut = i["oid"], max(0.0, round(i["length"] - 1, 1))
             grade = f"<span class=grade>{e(str(i['tier']))} {e(str(i['score']))}</span>" if i["score"] is not None else ""
+            pages = "".join(f"<label class=row><input type=checkbox name=pages value={p['oid']} checked> {e(p['page'])} <span class=muted>{e(p['platform'])}</span></label>"
+                            for p in i["pages"])
             cards.append(
-                f"<div class=card><div class=row><span class=logo>{e((i['page'] or '?')[0].upper())}</span><b>{e(i['page'])}</b>"
-                f"<span class=muted>{e(i['platform'])}</span>{grade}</div><p>{e(i['title'])}</p>"
+                f"<div class=card><div class=row><b>{e(i['title'] or 'Clip')}</b>{grade}</div>"
                 f"<video src='/m/{k}/video/{oid}' controls playsinline preload=metadata></video>"
-                f"<form class=approve method=post action='/m/{k}/approve/{oid}'><p class=muted>Caption</p>"
-                f"<textarea name=caption rows=4 maxlength=2200>{e(i['caption'])}</textarea><input type=hidden name=watched value=0>"
+                f"<form class=approve method=post action='/m/{k}/approve/{oid}'><p class=muted>Post to</p>{pages}<p class=muted>Caption (leave it to keep each page's own)</p>"
+                f"<textarea name=caption rows=4 maxlength=2200>{e(i['caption'])}</textarea><input type=hidden name=original value='{e(i['caption'])}'>"
+                "<input type=hidden name=watched value=0>"
                 "<button type=submit class=go disabled>Approve and post now</button><p class='muted hint'>Watch it first (to the end, or most of it)</p></form>"
                 f"<form method=post action='/m/{k}/reject/{oid}'><textarea name=note rows=2 maxlength=500 placeholder='Why not? (teaches the screener)'></textarea>"
                 "<button type=submit class=no>Reject</button></form>"
@@ -736,24 +748,35 @@ def create_app(ctx) -> FastAPI:
         f = await form(request)
         if f.get("watched") != "1" or oid not in played:
             return back(key, "Watch the video before approving")
+        clip = next((c for c in await run_in_threadpool(phone_clips, ctx) if oid in [p["oid"] for p in c["pages"]]), None)
+        chosen = {int(x) for x in f["pages"].split(",") if x.isdigit()} if "pages" in f else None  # none sent: every page
+        oids = [p["oid"] for p in clip["pages"] if chosen is None or p["oid"] in chosen] if clip else []
+        if not oids:
+            return back(key, "Pick at least one page")
+        edited = f.get("caption") if f.get("caption") != f.get("original") else None
         def go():
+            names = []
             with ctx.db.session() as s:
-                o = posting.approve(s, oid, "you", watched=True, caption=f.get("caption"))
-                return (o.destination.display_name or o.destination.handle) if o.destination else o.platform
+                for x in oids:
+                    o = posting.approve(s, x, "you", watched=True, caption=edited)
+                    names.append((o.destination.display_name or o.destination.handle) if o.destination else o.platform)
+            return names
         try:
-            page = await run_in_threadpool(go)
+            pages = await run_in_threadpool(go)
         except posting.PostingError as err:
             return back(key, str(err))
-        return back(key, f"Posting now to {page}")
+        return back(key, f"Posting now to {', '.join(pages)}")
 
     @app.post("/m/{key}/reject/{oid}")
     async def phone_reject(key: str, oid: int, request: Request):
         if (bad := phone_gate(request, key)):
             return bad
         note = (await form(request)).get("note", "").strip() or "Rejected"
+        clip = next((c for c in await run_in_threadpool(phone_clips, ctx) if oid in [p["oid"] for p in c["pages"]]), None)
         def no():
             with ctx.db.session() as s:
-                posting.reject(s, oid, "you", note)
+                for i, p in enumerate(clip["pages"] if clip else [{"oid": oid}]):
+                    posting.reject(s, p["oid"], "you", note, teach=i == 0)  # one clip, one lesson
         try:
             await run_in_threadpool(no)
         except posting.PostingError as err:

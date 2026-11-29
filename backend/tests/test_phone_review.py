@@ -93,3 +93,16 @@ def test_discord_ping_links_the_phone_page_only_on_tailscale(env):
     assert "Review on phone" not in notify.ready_message("t", None, [])["embeds"][0]["description"]
     companion.phone_revoke(ctx)
     assert companion.phone_link(ctx) is None
+
+
+def test_a_clip_for_two_pages_is_one_card_and_approving_posts_the_ticked_pages(env):
+    ctx, c, cid, mc, key = _setup(env)  # this clip goes to a TikTok page and a YouTube page
+    cards = mcp.phone_clips(ctx)
+    assert len(cards) == 1 and len(cards[0]["pages"]) == 2 and len(_oids(mc, key)) == 1  # one video to watch, not two
+    first, second = (p["oid"] for p in cards[0]["pages"])
+    mc.get(f"/m/{key}/video/{first}", headers=H)
+    r = mc.post(f"/m/{key}/approve/{first}", data={"watched": "1", "pages": str(second), "caption": "x", "original": "x"},
+                headers=H, follow_redirects=False)
+    assert "Posting%20now" in r.headers["location"]
+    with ctx.db.session() as s:
+        assert s.get(ClipOutput, second).review == "approved" and s.get(ClipOutput, first).review == "pending"  # only the ticked one
