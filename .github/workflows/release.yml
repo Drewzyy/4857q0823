@@ -4,7 +4,7 @@ name: Build Vyral installers
 on:
   push:
     branches: [claude/laughing-darwin-p2x8x6]
-    paths: ["backend/**", "frontend/**", "desktop/**", "scripts/**", ".github/workflows/release.yml"]
+    paths: ["backend/**", "frontend/**", "desktop/**", "scripts/**", "extension/**", ".github/workflows/release.yml"]
   workflow_dispatch:
 
 permissions:
