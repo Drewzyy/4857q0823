@@ -54,7 +54,7 @@ Vyral.run(async (job, cfg) => {
   await Vyral.sleep(5000);
   const failed = () => {
     const box = [...document.querySelectorAll('[role="dialog"], [role="alert"], [class*="toast" i], [class*="modal" i]')]
-      .find((el) => /something went wrong|try again|couldn'?t (post|upload)|failed/i.test(el.innerText || ""));
+      .find((el) => /something went wrong|try again|couldn'?t (post|upload)|failed|too many|too often|limit/i.test(el.innerText || ""));
     return box ? (box.innerText || "").trim().slice(0, 200) : null;
   };
   const closeError = () => {
@@ -72,7 +72,7 @@ Vyral.run(async (job, cfg) => {
     if (what === "again" && (agains = (agains || 0) + 1) <= 3) { await Vyral.sleep(3000); postButton()?.click(); tries--; continue; }
     if (what === "again") throw new Error("TikTok kept asking to turn on content checks: turn them on in TikTok Studio's settings once, then try again");
     if (what === "done") break;
-    if (tries >= 2) throw new Error(`TikTok said: ${what}`);
+    if (tries >= 2 || /too many|too often|limit|later/i.test(what)) throw new Error(`TikTok said: ${what}`); // told to slow down: no retry, the page rests
     closeError();
     await Vyral.sleep(15000);
     const again = await Vyral.waitFor(() => postButton() && uploaded() ? postButton() : null, 120000, "the Post button again");

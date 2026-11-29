@@ -21,6 +21,7 @@ video is marked uploaded and its link is found by itself from your page (TikTok,
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, select
@@ -67,6 +68,9 @@ def next_job(s: Session, why: list[str] | None = None, instance: str | None = No
             why.append(f"scheduled for {o.scheduled_at:%b %d %H:%M} UTC")
             continue
         st = dict(o.destination.settings or {}) if o.destination else {}
+        if st.get("rest_until") and datetime.fromisoformat(st["rest_until"]) > now:  # its site asked it to slow down
+            why.append(f"{o.destination.handle} is resting until {st['rest_until'][11:16]} UTC: {st.get('rest_reason', 'the site limited posting')}")
+            continue
         yours = o.reviewed_by == "you"  # your Approve means post now: no posting hours, spacing or daily cap
         if not yours and o.destination_id and _posted_today(s, o.destination_id) >= int(st.get("daily_cap", 3)):
             why.append(f"{o.destination.handle} already has its {int(st.get('daily_cap', 3))} posts today")
@@ -166,7 +170,16 @@ def failed(ctx, oid: int, reason: str) -> dict:
         o.post_check = {**(o.post_check or {}), "companion_failed_at": datetime.now(timezone.utc).isoformat(),
                         "companion_error": reason[:300]}
         audit(s, "clip.companion_failed", "output", oid, {"reason": reason[:300]})
+        if RATE_LIMITED.search(reason) and o.destination:  # the site says slow down: that page rests, nothing is hidden
+            until = datetime.now(timezone.utc) + BACK_OFF
+            o.destination.settings = {**(o.destination.settings or {}), "rest_until": until.isoformat(),
+                                      "rest_reason": reason[:200]}
+            audit(s, "page.resting", "destination", o.destination_id, {"until": until.isoformat(), "reason": reason[:200]})
     return {"ok": True}
+
+
+RATE_LIMITED = re.compile(r"too many|too often|too frequent|rate limit|limit reached|try again later|slow down|posting limit|temporarily", re.I)
+BACK_OFF = timedelta(hours=6)  # how long a page posts nothing after its site said it was posting too much
 
 
 def extension_dir():

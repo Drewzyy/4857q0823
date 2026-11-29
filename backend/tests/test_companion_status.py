@@ -187,3 +187,17 @@ def test_startup_opens_each_ticked_profile_per_os(ctx, client, tmp_path, monkeyp
         assert companion.open_sites(s) == ["profile:Profile 2"] and len(ran) == 3
     companion._beats.clear()
     assert companion.heartbeat({"instance": "a"}).get("open_pages") and not companion.heartbeat({"instance": "a"}).get("open_pages")
+
+
+def test_a_page_rests_for_hours_when_its_site_says_too_many(ctx, tmp_path, monkeypatch):
+    ids = _two_tiktok_jobs(ctx, tmp_path, monkeypatch)
+    _beat("a", "@one")
+    companion.failed(ctx, ids["@one"], "TikTok said: You're posting too often. Try again later")
+    with ctx.db.session() as s:
+        from clippr.models import ClipOutput
+        s.get(ClipOutput, ids["@one"]).post_check = {}  # not the hour's snooze: the page's rest
+    job, why = _next(ctx, "a")
+    assert job is None and any("@one is resting until" in w for w in why)
+    companion.failed(ctx, ids["@two"], "Timed out waiting for the Post button")  # an ordinary failure: no rest
+    with ctx.db.session() as s:
+        assert "rest_until" not in (s.get(DestinationAccount, 2).settings or {})
