@@ -67,6 +67,7 @@ Vyral.run(async (job, cfg) => {
   const done = () => /manage your posts|your video (has been|is being) (uploaded|posted)|video published|posted/i.test(document.body.innerText)
     || /\/tiktokstudio\/content/.test(location.pathname);
   let agains = 0;
+  await Vyral.verify(document.querySelector('[data-e2e="caption_container"] [contenteditable="true"], .public-DraftEditor-content[contenteditable="true"]') || box, job.caption || "");
   await Vyral.press(postButton(), job, "filled in. Check it, then press Post.", postButton);
   for (let tries = 1; ; tries++) { // TikTok sometimes refuses the first press; one more try after a pause, like a person would
     let asked = false; // the checks popup can also come up after Post: turn them on, let them run, press Post again

@@ -91,6 +91,23 @@ const Vyral = {
       .map((el) => (el.innerText || "").trim().replace(/\s+/g, " ")).filter((x) => x && x.length < 300).slice(0, 6);
   },
 
+  // The last look before Post: the box holds exactly the caption, and no "vyral-123" file name. Fixed once if not;
+  // if it's still wrong nothing is posted (the reason shows in the popup and Vyral).
+  async verify(box, text, what = "caption") {
+    const norm = (s) => (s || "").replace(/\s+/g, " ").trim();
+    const bare = (s) => (s || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ""); // sites restyle #tags and @names: compare the words
+    const ok = () => { const got = norm(box.innerText ?? box.value);
+      return !/vyral-\d+/i.test(got) && bare(got).includes(bare(text)) && bare(got).length <= bare(text).length + 3; };
+    for (let i = 0; i < 2 && !ok(); i++) {
+      this.log(`${what} not right before posting (${JSON.stringify(norm(box.innerText ?? box.value).slice(0, 120))}): putting it in again`);
+      if ("value" in box && box.tagName !== "DIV") { box.value = text; box.dispatchEvent(new Event("input", { bubbles: true })); }
+      else if (i === 0) this.paste(box, text, true); else this.type(box, text);
+      await this.sleep(1500);
+    }
+    if (!ok()) throw new Error(`The ${what} didn't come out right, so nothing was posted (it showed: ${norm(box.innerText ?? box.value).slice(0, 120)})`);
+    this.log(`${what} checked`);
+  },
+
   banner(text) {
     this.log(text);
     let b = document.getElementById("vyral-banner");
