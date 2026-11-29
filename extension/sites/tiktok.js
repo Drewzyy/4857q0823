@@ -46,7 +46,10 @@ Vyral.run(async (job, cfg) => {
     await Vyral.sleep(250 + Math.random() * 350);
   }
   await Vyral.sleep(1500);
-  if (job.caption && !(box.innerText || "").includes(job.caption.slice(0, 20))) Vyral.type(box, job.caption); // paste ignored: type it (the form is settled now)
+  const wrong = () => job.caption && (!(box.innerText || "").includes(job.caption.slice(0, 20)) || /vyral-\d+/i.test(box.innerText || "")
+    || !(box.innerText || "").trim().startsWith(job.caption.trim().slice(0, 10)));
+  if (wrong()) { Vyral.paste(box, job.caption, true); await Vyral.sleep(800); } // the file name or a half caption is left: replace it all
+  if (wrong()) Vyral.type(box, job.caption); // paste ignored: type it (the form is settled now)
   await Vyral.sleep(500);
   document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); // close hashtag suggestions
   box.blur();

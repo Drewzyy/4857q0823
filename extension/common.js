@@ -1,5 +1,8 @@
 // Shared by the site scripts: asking for the job, waiting for the page, putting the video in, typing, and stopping
 // for anything that needs a person (a captcha, a login, a check). Never works around any of them.
+// Sites fill the caption with the file's name first, so it's named after the clip, never "vyral-376".
+const fileName = (job) => (job.title || "clip").replace(/[\\/:*?"<>|#@]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 60) || "clip";
+
 const Vyral = {
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
 
@@ -43,7 +46,7 @@ const Vyral = {
       port.onMessage.addListener((m) => {
         if (m.error) { reject(new Error(m.error)); port.disconnect(); }
         else if (m.chunk) parts.push(Uint8Array.from(atob(m.chunk), (c) => c.charCodeAt(0)));
-        else if (m.done) { resolve(new File(parts, `vyral-${job.output_id}.mp4`, { type: "video/mp4" })); port.disconnect(); }
+        else if (m.done) { resolve(new File(parts, `${fileName(job)}.mp4`, { type: "video/mp4" })); port.disconnect(); }
       });
       port.onDisconnect.addListener(() => reject(new Error("Couldn't get the video from Vyral (the connection dropped)")));
       port.postMessage({ video: job.video });
