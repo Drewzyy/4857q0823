@@ -29,7 +29,21 @@ async function call(cfg, path, init = {}) {
 
 async function note(text) {
   await chrome.storage.local.set({ last: { text, at: new Date().toISOString() } });
+  await log(text);
 }
+
+// A running log of what the extension did and what went wrong (no token, no passwords): the popup's "Copy report".
+let logging = Promise.resolve();
+function log(text, where = "extension") {
+  logging = logging.then(async () => {
+    const { log: lines = [] } = await chrome.storage.local.get("log");
+    lines.push(`${new Date().toISOString()} [${where}] ${String(text).slice(0, 600)}`);
+    await chrome.storage.local.set({ log: lines.slice(-300) });
+  }).catch(() => {});
+  return logging;
+}
+self.addEventListener("error", (e) => log(`error: ${e.message} (${e.filename}:${e.lineno})`));
+self.addEventListener("unhandledrejection", (e) => log(`unhandled: ${e.reason?.message || e.reason}`));
 
 function notify(title, message) {
   chrome.notifications.create({ type: "basic", iconUrl: "icon.png", title, message, priority: 2 });
@@ -171,6 +185,9 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       reply(await accounts());
     } else if (msg.type === "refresh") {
       await refresh();
+      reply(true);
+    } else if (msg.type === "log") {
+      await log(msg.text, sender.tab ? new URL(sender.tab.url || "about:blank").hostname : "page");
       reply(true);
     } else if (msg.type === "now") {
       await tick();

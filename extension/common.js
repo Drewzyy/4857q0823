@@ -78,7 +78,18 @@ const Vyral = {
     el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
   },
 
+  log(text) {
+    try { chrome.runtime.sendMessage({ type: "log", text }); } catch { /* the extension was reloaded */ }
+  },
+
+  // What the page shows when something fails: error boxes, toasts and dialogs (for the report).
+  pageErrors() {
+    return [...document.querySelectorAll('[role="alert"], [role="dialog"], [class*="toast" i], [class*="error" i], [class*="modal" i]')]
+      .map((el) => (el.innerText || "").trim().replace(/\s+/g, " ")).filter((x) => x && x.length < 300).slice(0, 6);
+  },
+
   banner(text) {
+    this.log(text);
     let b = document.getElementById("vyral-banner");
     if (!b) {
       b = document.createElement("div");
@@ -122,12 +133,17 @@ const Vyral = {
     const got = await this.job();
     if (!got) return; // not a tab Vyral opened
     const { job } = got;
+    // Errors on the page while posting go in the report (the site's own crashes included, as far as they reach here).
+    window.addEventListener("error", (e) => this.log(`page error: ${e.message || e.error?.message || "?"}`));
+    window.addEventListener("unhandledrejection", (e) => this.log(`page unhandled: ${e.reason?.message || e.reason}`));
+    this.log(`job ${job.output_id} on ${location.href} (auto: ${!!job.auto})`);
     this.banner(`posting to ${job.destination?.name || job.platform}…`);
     try {
       const url = await steps(job, got);
       await this.report({ posted: true, post_url: url || null });
     } catch (e) {
       const why = e.message || String(e);
+      this.log(`failed: ${why} | on screen: ${JSON.stringify(this.pageErrors())} | at ${location.href}`);
       if (this.blocked()) await chrome.runtime.sendMessage({ type: "attention", stopped: true, text: why });
       await this.report({ posted: false, reason: why });
     }

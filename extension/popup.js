@@ -14,6 +14,16 @@ document.getElementById("pause").onclick = async () => {
   show();
 };
 document.getElementById("now").onclick = async () => { await chrome.runtime.sendMessage({ type: "now" }); show(); };
+document.getElementById("report").onclick = async () => {
+  const s = await chrome.storage.local.get(["log", "enabled", "paused", "address", "label", "status", "last"]);
+  const { job } = await chrome.storage.session.get("job");
+  const text = [`Vyral Companion ${chrome.runtime.getManifest().version}`, navigator.userAgent,
+    `on: ${!!s.enabled}, paused: ${!!s.paused}, address: ${s.address || "default"}, profile: ${s.label || "-"}`,
+    `signed in: ${JSON.stringify(s.status || {})}`, `posting now: ${job ? job.platform + " " + job.output_id : "nothing"}`,
+    `last: ${s.last ? s.last.text : "-"}`, "", ...(s.log || [])].join("\n"); // never the token
+  await navigator.clipboard.writeText(text);
+  document.getElementById("report").textContent = "Copied: paste it to Claude";
+};
 document.getElementById("options").onclick = () => chrome.runtime.openOptionsPage();
 show();
 watchAccounts(document.getElementById("accounts"), true);
