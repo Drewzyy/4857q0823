@@ -14,7 +14,7 @@ Vyral.run(async (job, cfg) => {
       const b = document.querySelector("#next-button");
       return b && b.getAttribute("aria-disabled") !== "true" ? b : null;
     }, 120000, "the Next button");
-    next.click();
+    await Vyral.click(next);
     await Vyral.sleep(1500);
   }
   (await Vyral.waitFor(() => document.querySelector('tp-yt-paper-radio-button[name="PUBLIC"]'), 30000, "the Public choice")).click();

@@ -4,7 +4,7 @@ Vyral.run(async (job, cfg) => {
     const icon = document.querySelector('svg[aria-label="New post"], svg[aria-label="Create"]');
     return icon ? icon.closest('a, div[role="button"], span[role="link"], div[role="link"]') || icon : null;
   }, 60000, "the Create button");
-  create.click();
+  await Vyral.click(create);
   await Vyral.sleep(1500);
   Vyral.byText(/^post$/i, 'a, div[role="button"], span, div[role="menuitem"]')?.click(); // newer menus ask Post or Live
   const input = await Vyral.waitFor(() => document.querySelector('div[role="dialog"] input[type="file"], form input[type="file"]'), 60000, "the upload box");
@@ -13,7 +13,7 @@ Vyral.run(async (job, cfg) => {
   Vyral.byText(/^ok$/i)?.click(); // "video posts are now shared as reels"
   for (let i = 0; i < 2; i++) { // crop, then edit
     const next = await Vyral.waitFor(() => Vyral.byText(/^next$/i), 120000, "the Next button");
-    next.click();
+    await Vyral.click(next);
     await Vyral.sleep(2000);
   }
   const caption = await Vyral.waitFor(() => document.querySelector('div[aria-label^="Write a caption"][contenteditable="true"], textarea[aria-label^="Write a caption"]'),

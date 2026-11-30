@@ -108,6 +108,50 @@ const Vyral = {
     this.log(`${what} checked`);
   },
 
+  // Typed a character at a time at the caret (the editor's own input handling runs for each one, so its # and @
+  // suggestion lists open the way they do for a person).
+  async typeSlowly(el, text) {
+    el.focus();
+    for (const ch of text) {
+      document.execCommand("insertText", false, ch);
+      await this.sleep(70 + Math.random() * 90);
+    }
+  },
+
+  // After typing "#fyp" or "@name": pick that exact entry from the site's suggestion list, so it's a real hashtag
+  // or a real tag of that account. Returns false (left as text) if the list doesn't offer it.
+  async pickSuggestion(token) {
+    const want = token.slice(1).toLowerCase();
+    const found = await (async () => {
+      for (let i = 0; i < 10; i++) { // up to 5 s for the list to load
+        const opts = [...document.querySelectorAll('[role="option"], [role="listbox"] li, [class*="mention" i] [class*="item" i], [class*="hashtag" i] [class*="item" i], [class*="suggest" i] [class*="item" i]')]
+          .filter((el) => el.offsetParent !== null);
+        const hit = opts.find((el) => {
+          const words = (el.innerText || "").toLowerCase().split(/\s+/).map((w) => w.replace(/^[#@]/, ""));
+          return words.includes(want);
+        });
+        if (hit) return hit;
+        await this.sleep(500);
+      }
+      return null;
+    })();
+    if (!found) { this.log(`no suggestion offered for ${token}: left as text`); return false; }
+    await this.sleep(400 + Math.random() * 400);
+    found.scrollIntoView({ block: "nearest" });
+    found.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    found.click();
+    this.log(`picked ${token} from the list`);
+    await this.sleep(600);
+    return true;
+  },
+
+  // Look first, then act: a short pause so the page has settled before every click.
+  async click(el, ms = 2000) {
+    await this.sleep(ms);
+    el.scrollIntoView({ block: "center" });
+    el.click();
+  },
+
   banner(text) {
     this.log(text);
     let b = document.getElementById("vyral-banner");
@@ -123,7 +167,7 @@ const Vyral = {
 
   async press(button, job, ready, find) {
     if (job.auto) {
-      button.click();
+      await this.click(button); // 2 s to settle first
       return;
     }
     this.banner(ready + " (or tap Post it in the Discord ping on your phone)");

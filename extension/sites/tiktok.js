@@ -40,12 +40,22 @@ Vyral.run(async (job, cfg) => {
   // crashed it. The caption box may have been replaced, so it's looked up again.
   const box = document.querySelector('[data-e2e="caption_container"] [contenteditable="true"], .public-DraftEditor-content[contenteditable="true"]') || editor;
   Vyral.banner("adding the caption…");
-  const parts = (job.caption || "").split(/(?<=\s)/); // word by word, each pasted on its own with a short pause
-  for (let i = 0; i < parts.length; i++) {
-    Vyral.paste(box, parts[i], i === 0);
-    await Vyral.sleep(250 + Math.random() * 350);
+  // Cleared, then typed out: plain words a character at a time, and each #hashtag / @tag picked from TikTok's own
+  // list so it's a real hashtag or a real tag of that creator, not just text.
+  box.focus();
+  window.getSelection().selectAllChildren(box);
+  document.execCommand("delete"); // clears the file name TikTok put in
+  await Vyral.sleep(800);
+  for (const token of (job.caption || "").split(/(\s+)/)) {
+    if (!token) continue;
+    if (/^[#@][\w.]{2,}$/.test(token)) {
+      await Vyral.typeSlowly(box, token);
+      if (!(await Vyral.pickSuggestion(token))) await Vyral.typeSlowly(box, " ");
+    } else {
+      await Vyral.typeSlowly(box, token);
+    }
   }
-  await Vyral.sleep(1500);
+  await Vyral.sleep(2000);
   const wrong = () => job.caption && (!(box.innerText || "").includes(job.caption.slice(0, 20)) || /vyral-\d+/i.test(box.innerText || "")
     || !(box.innerText || "").trim().startsWith(job.caption.trim().slice(0, 10)));
   if (wrong()) { Vyral.paste(box, job.caption, true); await Vyral.sleep(800); } // the file name or a half caption is left: replace it all
@@ -73,14 +83,14 @@ Vyral.run(async (job, cfg) => {
     let asked = false; // the checks popup can also come up after Post: turn them on, let them run, press Post again
     const what = await Vyral.waitFor(() => { if (handleChecks()) asked = true; return done() ? "done" : failed() || (asked && !checking() && postButton() ? "again" : null); },
       20 * 60000, "the post to go out");
-    if (what === "again" && (agains = (agains || 0) + 1) <= 3) { await Vyral.sleep(3000); postButton()?.click(); tries--; continue; }
+    if (what === "again" && (agains = (agains || 0) + 1) <= 3) { await Vyral.sleep(3000); { const b = postButton(); if (b) await Vyral.click(b); } tries--; continue; }
     if (what === "again") throw new Error("TikTok kept asking to turn on content checks: turn them on in TikTok Studio's settings once, then try again");
     if (what === "done") break;
     if (tries >= 2 || /too many|too often|limit|later/i.test(what)) throw new Error(`TikTok said: ${what}`); // told to slow down: no retry, the page rests
     closeError();
     await Vyral.sleep(15000);
     const again = await Vyral.waitFor(() => postButton() && uploaded() ? postButton() : null, 120000, "the Post button again");
-    again.click();
+    await Vyral.click(again);
   }
   return null; // TikTok doesn't show the link here: Vyral finds it on your page
 });
