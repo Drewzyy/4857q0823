@@ -39,6 +39,7 @@ class RemotePost:
     thumbnail: str | None = None
     channels: tuple[str, ...] = ()  # who posted it: handle, name, channel (any yt-dlp knows)
     music: str | None = None  # the song on it, as the platform names it (TikTok: "track - artist")
+    text: str = ""  # description and page links, searched for a YouTube video the post comes from
 
 
 @dataclass
@@ -173,6 +174,7 @@ def _post(e: dict, fallback_url: str = "") -> RemotePost:
         thumbnail=e.get("thumbnail") or ((e.get("thumbnails") or [{}])[-1].get("url")),
         channels=tuple(str(e[k]) for k in ("uploader_id", "uploader", "channel", "channel_id") if e.get(k)),
         music=" - ".join(str(e[k]) for k in ("track", "artist") if e.get(k)) or None,
+        text=" ".join(str(e[k]) for k in ("description", "webpage_url", "original_url") if e.get(k))[:4000],
     )
 
 

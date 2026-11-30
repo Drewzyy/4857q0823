@@ -50,6 +50,8 @@ class FakeFetcher:
 
     def recent_vods(self, channel_url, limit):
         self.calls.append(("vods", channel_url))
+        if "youtube" in channel_url:
+            return []  # a creator who never streams has an empty Live tab
         return [RemoteVod("1", "https://www.twitch.tv/videos/1", "Yesterday's stream"),
                 RemoteVod("2", "https://www.twitch.tv/videos/2", "Big stream")][:limit]
 

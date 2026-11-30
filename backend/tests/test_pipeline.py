@@ -751,6 +751,50 @@ def test_search_gives_up_after_twenty_streams(env, monkeypatch):
     assert ref["status"] == "no_match" and "last 1 stream" in ref["status_detail"]
 
 
+def _yt_only_creator(c):
+    cid = c.post("/api/creators", json={"name": "Quiet", "clip_permission": True, "vod_channels": ["https://www.youtube.com/@quiet"]}).json()["id"]
+    c.post("/api/destinations", json={"platform": "tiktok", "display_name": "Quiet page", "creator_ids": [cid]})
+    return cid
+
+
+def test_a_creator_who_never_streams_is_clipped_from_a_youtube_upload(env, screen_passes):
+    ctx, c, fake = env
+    _yt_only_creator(c)
+    fake.post_details = lambda url: RemotePost("Q1", url, "quiet moment #quiet")
+    fake.uploads = [RemotePost("o1", "https://www.youtube.com/videos/1", "Other video"),
+                    RemotePost("up1", "https://www.youtube.com/watch?v=up1", "The video")]
+    rid = c.post("/api/references", json={"url": "https://www.tiktok.com/@clips/video/q1"}).json()["id"]
+    drain(ctx)
+    ref = next(r for r in c.get("/api/references").json() if r["id"] == rid)
+    assert ref["status"] == "ready", ref["status_detail"]
+    assert ref["vod_url"] == "https://www.youtube.com/watch?v=up1"
+    assert any(x[0] == "section" and x[1] == "https://www.youtube.com/watch?v=up1" for x in fake.calls)
+
+
+def test_a_youtube_link_in_the_post_is_tried_first(env, screen_passes):
+    ctx, c, fake = env
+    _yt_only_creator(c)
+    link = "https://www.youtube.com/watch?v=direct1"
+    fake.post_details = lambda url: RemotePost("Q2", url, "quiet moment", text=f"full video {link}")
+    fake.uploads = [RemotePost("up1", "https://www.youtube.com/watch?v=up1", "The video")]
+    rid = c.post("/api/references", json={"url": "https://www.tiktok.com/@clips/video/q2"}).json()["id"]
+    drain(ctx)
+    ref = next(r for r in c.get("/api/references").json() if r["id"] == rid)
+    assert ref["status"] == "ready" and ref["vod_url"] == link, ref["status_detail"]
+    assert not any(x[0] == "uploads" for x in fake.calls)  # found before the channel was listed
+
+
+def test_nothing_in_the_uploads_ends_no_match_with_a_reason(env):
+    ctx, c, fake = env
+    _yt_only_creator(c)
+    fake.post_details = lambda url: RemotePost("Q3", url, "quiet moment #quiet")
+    fake.uploads = [RemotePost("o1", "https://www.youtube.com/videos/1", "Other video")]
+    rid = c.post("/api/references", json={"url": "https://www.tiktok.com/@clips/video/q3"}).json()["id"]
+    drain(ctx)
+    ref = next(r for r in c.get("/api/references").json() if r["id"] == rid)
+    assert ref["status"] == "no_match" and "1 recent video(s)" in ref["status_detail"], ref["status_detail"]
+
+
 def test_gameplay_split_stickers_and_presets(env, tmp_path):
     from clippr.media.ffmpeg import run
     ctx, c, fake = env

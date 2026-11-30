@@ -10,6 +10,8 @@ import logging
 import random
 import re
 import shutil
+import time
+from itertools import chain
 
 import numpy as np
 from datetime import datetime, timedelta, timezone
@@ -22,7 +24,7 @@ from sqlalchemy import delete, func, select
 from . import campaigns, companion, content, describe, events, files, grade, identify, moments, notify, obsidian, posting, preedit, safety, screen, style, titles, tuner
 from .api.system import load_settings
 from .audit import audit
-from .fetch import MONITORABLE, FetchError, RemotePost, RemoteVod
+from .fetch import MONITORABLE, FetchError, find_long_links, RemotePost, RemoteVod
 from .media import deadair, facecam, match, nsfw, onscreen, overlay, quality, sfx
 from .media.ffmpeg import FFmpegError, probe, run, scene_cuts
 from .media.overlay import Word
@@ -37,6 +39,8 @@ POSTS_PER_CHECK = 12
 LIVE_RETRY_SECONDS = 1800
 STREAM_CLIP_PLATFORMS = ("twitch", "kick")  # sources whose posts are viewers' clips of a stream
 MAX_STREAMS_SEARCHED = 20  # past this many streams, give up instead of searching on for hours
+MAX_UPLOADS_SEARCHED = 30  # a YouTube creator's newest videos checked after their streams
+UPLOAD_SEARCH_SECONDS = 900  # time budget for those videos
 CHAT_BUDGET = 60.0  # seconds spent reading a stream's chat replay, at most
 LIVE_WAITS = 24  # a still-live stream is looked at again every 30 minutes, for up to 12 hours
 
@@ -384,7 +388,13 @@ class Pipeline:
             if not creators:
                 return self._stop(rid, "needs_setup", "Add the streamer under Source Accounts > Creators, with their Twitch, YouTube "
                                   "or Kick channel, so Vyral knows whose streams to search.", account, ref.url)
-            usable = [c for c in creators if c.clip_permission and (vod_override or c.vod_channels)]
+            # Creators who never stream: their clips come from videos on their YouTube channel (or a watched YouTube account).
+            yt = {c.id: [ch for ch in c.vod_channels or [] if "youtu" in ch] for c in creators}
+            for a in s.scalars(select(SourceAccount).where(SourceAccount.platform == "youtube")):
+                for i in source_creator_ids(a):
+                    if i in yt:
+                        yt[i].append(a.profile_url)
+            usable = [c for c in creators if c.clip_permission and (vod_override or c.vod_channels or yt[c.id])]
             if not usable:
                 c = creators[0]
                 why = (f"Confirm you have permission to clip {c.name} (Creators > Edit)." if not c.clip_permission
@@ -427,24 +437,69 @@ class Pipeline:
             if pointed:
                 candidates = identify.rank_candidates(pointed, clue)
 
-            found, searched, live = None, 0, []
+            found, searched, live, ups = None, 0, [], 0
             use_post = False
             if from_stream_clip and not vod_override:
                 *found, use_post = self._stream_clip(ref_url, ref_feats, candidates, account, ref_platform,
                                                      ref_title, posted_at)
                 found = tuple(found)
+            # A YouTube video the post links to is tried first (the caption, the page's description and its links).
+            linked: list[RemoteVod] = []
+            if not found and not vod_override:
+                text = ref_title or ""
+                try:
+                    text += " " + self.ctx.fetcher.post_details(ref_url).text
+                except FetchError:
+                    pass  # the caption alone
+                for link in find_long_links(text):
+                    if link == ref_url or "youtu" not in link:
+                        continue
+                    try:
+                        linked.append(self.ctx.fetcher.vod_details(link))
+                    except FetchError:
+                        log.info("couldn't open the linked video %s", link)
             if not found and not live:
                 self._set(rid, "processing", "Finding the most likely streams")
-            for v, cid, cname in ([] if found or live else self._search_order(candidates, clue, posted_at, cfg.monitoring.streams_to_search)):
+            upload_urls: set[str] = set()
+            deadline = time.monotonic() + UPLOAD_SEARCH_SECONDS
+
+            def uploads():  # after the streams: a YouTube creator's regular videos (listed only if reached)
+                tried = set()
+                for cid, cname, _ in candidates:
+                    for ch in yt.get(cid, []):
+                        try:
+                            vids = self.ctx.fetcher.recent_uploads(ch, MAX_UPLOADS_SEARCHED)
+                        except FetchError as e:
+                            log.info("couldn't list %s's videos: %s", ch, e)
+                            continue
+                        for u in vids:
+                            if u.url not in tried:
+                                tried.add(u.url)
+                                upload_urls.add(u.url)
+                                yield RemoteVod(u.id, u.url, u.title, u.duration, u.posted_at), cid, cname
+
+            order = [] if found else chain(((v, candidates[0][0], candidates[0][1]) for v in linked),
+                                           self._search_order(candidates, clue, posted_at, cfg.monitoring.streams_to_search), uploads())
+            seen_urls: set[str] = set()
+            for v, cid, cname in order:
                 if stop_requested():  # the user pressed Stop; the job is already marked cancelled
                     return {"status": "stopped"}
+                if v.url in seen_urls:
+                    continue
+                seen_urls.add(v.url)
                 if v.is_live:
                     live.append(cname)  # downloading a stream that's still going would never finish
                     continue
-                if searched >= MAX_STREAMS_SEARCHED:
-                    break  # well past where a recent clip's moment would be
-                searched += 1
-                self._set(rid, "processing", f"Searching {cname}'s stream {searched}: {v.title or v.url}"[:300])
+                if v.url in upload_urls:
+                    if ups >= MAX_UPLOADS_SEARCHED or time.monotonic() > deadline:
+                        break
+                    ups += 1
+                    self._set(rid, "processing", f"Searching {cname}'s video {ups}: {v.title or v.url}"[:300])
+                else:
+                    if searched >= MAX_STREAMS_SEARCHED:
+                        continue  # well past where a recent clip's moment would be (videos after the streams are still searched)
+                    searched += 1
+                    self._set(rid, "processing", f"Searching {cname}'s stream {searched}: {v.title or v.url}"[:300])
                 m = match.find_in_stream(ref_feats, self._vod_features(v.url, v.title))
                 if m:
                     found = (v, m, cid, cname)
@@ -458,8 +513,9 @@ class Pipeline:
                                       delay=LIVE_RETRY_SECONDS, max_attempts=3)
                 return {"status": "waiting_for_live_stream"}
             if not found:
-                return self._stop(rid, "no_match", f"Couldn't find this moment in {names}'s last {searched} stream(s). "
-                                  "If it's from an older stream, paste that stream's link with Retry.", account, ref_url)
+                seen = f"last {searched} stream(s)" + (f" or {ups} recent video(s)" if ups else "") + (" or the linked video" if linked else "")
+                return self._stop(rid, "no_match", f"Couldn't find this moment in {names}'s {seen}. "
+                                  "If it's from an older stream or video, paste its link with Retry.", account, ref_url)
             vod, m, matched_id, creator_name = found
             # Many viewers clip the same Twitch moment: make it once (unless the user pressed Retry to make it anyway).
             # A clip that has expired doesn't count: the moment can be made again.
