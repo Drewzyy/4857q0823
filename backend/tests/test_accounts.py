@@ -88,3 +88,61 @@ def test_dashboard_real_counts(client):
     assert d["pipeline"]["ready_to_upload"] == 0 and d["monitoring"]["watching"] == 3 and d["monitoring"]["retention_days"] == 30
     assert d["storage"]["used_bytes"] > 0
     assert len(client.get("/api/audit").json()) > 0
+
+
+def test_a_page_account_cant_be_added_twice(client):
+    a = client.post("/api/destinations", json={"platform": "tiktok", "display_name": "One", "handle": "@Vyral.Clips"})
+    assert a.status_code == 201
+    twin = client.post("/api/destinations", json={"platform": "tiktok", "display_name": "Two", "handle": "vyral.clips"})
+    assert twin.status_code == 409
+    other_site = client.post("/api/destinations", json={"platform": "instagram", "display_name": "Three", "handle": "vyral.clips"})
+    assert other_site.status_code == 201  # same name on another site is another account
+    assert client.post("/api/destinations", json={"platform": "tiktok", "display_name": "No handle"}).status_code == 201
+    assert client.post("/api/destinations", json={"platform": "tiktok", "display_name": "No handle 2"}).status_code == 201
+    assert client.patch(f"/api/destinations/{other_site.json()['id']}", json={"handle": "@vyral.clips"}).status_code == 200
+    third = client.post("/api/destinations", json={"platform": "tiktok", "display_name": "Four", "handle": "other"}).json()
+    assert client.patch(f"/api/destinations/{third['id']}", json={"handle": "@VYRAL.CLIPS"}).status_code == 409
+
+
+def test_pages_for_lists_one_row_per_account_and_sources_show_their_pages(ctx, client):
+    from clippr.models import DestinationAccount
+    from clippr.routing import pages_for
+    c1 = client.post("/api/creators", json={"name": "A"}).json()["id"]
+    src = client.post("/api/sources", json={"input": "aclips", "creator_id": c1}).json()["id"]
+    page = client.post("/api/destinations", json={"platform": "tiktok", "display_name": "A", "handle": "@a", "creator_id": c1}).json()
+    with ctx.db.session() as s:  # a twin from an older version
+        s.add(DestinationAccount(platform="tiktok", external_id="manual:old", display_name="A again", handle="A", creator_ids=[c1], creator_id=c1))
+        s.add(DestinationAccount(platform="youtube", external_id="manual:off", display_name="Off", handle="@off", creator_ids=[c1], creator_id=c1, enabled=False))
+    with ctx.db.session() as s:
+        assert [d.id for d in pages_for(s, {c1})] == [page["id"]]
+    row = next(x for x in client.get("/api/sources").json() if x["id"] == src)
+    assert row["page_count"] == 1 and [p["id"] for p in row["pages"]] == [page["id"]]
+
+
+def test_merging_duplicate_pages_keeps_one_and_moves_everything_to_it():
+    import json
+    import tempfile
+    import sqlalchemy as sa
+    from alembic import command
+    from alembic.config import Config as AC
+    from clippr.db import MIGRATIONS_DIR, Database
+    d = tempfile.mkdtemp()
+    db = Database(f"sqlite:///{d}/t.db")
+    cfg = AC()
+    cfg.set_main_option("script_location", str(MIGRATIONS_DIR))
+    with db.engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        command.upgrade(cfg, "0023")
+        for i in (1, 2):
+            conn.execute(sa.text(f"INSERT INTO creators (id,name,color,notes,vod_channels,clip_permission,created_at) VALUES ({i},'C{i}','#fff','','[]',1,'2026-01-01')"))
+        conn.execute(sa.text("INSERT INTO destination_accounts (id,platform,external_id,display_name,handle,settings,enabled,creator_ids,creator_id,created_at) VALUES "
+                             "(1,'tiktok','m1','Main','@Main',:s1,0,'[1]',1,'2026-01-01'), (2,'tiktok','m2','Main','main',:s2,1,'[2]',2,'2026-01-02'), "
+                             "(3,'instagram','m3','Main','@main','{}',1,'[1]',1,'2026-01-03'), (4,'youtube','m4','No handle','','{}',1,'[]',NULL,'2026-01-04'), "
+                             "(5,'youtube','m5','Other','@o',:s5,1,'[]',NULL,'2026-01-05')"),
+                     {"s1": "{}", "s2": "{}", "s5": '{"feeds_from": [2]}'})
+    db.migrate()
+    with db.engine.connect() as conn:
+        pages = {r.id: r for r in conn.execute(sa.text("SELECT id, creator_ids, enabled, settings FROM destination_accounts")).all()}
+    assert sorted(pages) == [1, 3, 4, 5]  # the twin of @Main on TikTok is gone; Instagram's @main and the handle-less page stay
+    assert sorted(json.loads(pages[1].creator_ids)) == [1, 2] and pages[1].enabled
+    assert json.loads(pages[5].settings)["feeds_from"] == [1]

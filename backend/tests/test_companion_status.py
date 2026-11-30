@@ -183,8 +183,11 @@ def test_startup_opens_each_ticked_profile_per_os(ctx, client, tmp_path, monkeyp
     assert companion.open_profile("Profile 2") and ran[-1] == [str(exe), "--profile-directory=Profile 2"]
     assert not companion.open_profile("..\\evil") and len(ran) == 2  # only folders Chrome lists
     assert client.put("/api/settings", json={"posting": {"chrome_profiles": ["Profile 2"]}}).status_code == 200
+    companion._beats.clear()
     with ctx.db.session() as s:
         assert companion.open_sites(s) == ["profile:Profile 2"] and len(ran) == 3
+        companion.heartbeat({"instance": "a"})  # a connected extension: Chrome isn't launched again
+        assert companion.open_sites(s) == [] and len(ran) == 3
     companion._beats.clear()
     assert companion.heartbeat({"instance": "a"}).get("open_pages") and not companion.heartbeat({"instance": "a"}).get("open_pages")
 

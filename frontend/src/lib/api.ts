@@ -17,7 +17,7 @@ export interface Source {
   monitoring: "active" | "paused"; notes: string; creator: Creator | null; creators: Creator[]; folder: Folder | null; clip_uploads?: boolean;
   last_synced_at: string | null; next_check_at: string | null;
   last_error: string | null; watching_supported: boolean; baseline_done: boolean; created_at: string;
-  page_count: number; videos_discovered: number | null; videos_analyzed: number | null;
+  page_count: number; pages: { id: number; platform: string; handle: string; display_name: string }[]; videos_discovered: number | null; videos_analyzed: number | null;
 }
 
 export type FontKey = "montserrat" | "anton" | "bebas" | "poppins";
@@ -45,6 +45,14 @@ export interface Dashboard {
   monitoring: { enabled: boolean; interval_minutes: number; watching: number; last_check: string | null; errors: number; retention_days: number };
   storage: { data_dir: string; used_bytes: number; disk_free_bytes: number; disk_total_bytes: number };
   secret_backend: string;
+  today: { clips_made: number; waiting_review: number; posted: number };
+  offline: boolean;
+  sources: {
+    id: number; platform: string; username: string; monitoring: "active" | "paused"; last_checked: string | null; next_check: string | null; error: string | null;
+    pages: number; found: number; counts: Record<string, number>; why: { reason: string; count: number }[];
+  }[];
+  next_posts: { output_id: number; title: string; page: string; platform: string; at: string }[];
+  errors: { id: number; at: string; status: string; detail: string; source: string | null }[];
 }
 
 export interface AppSettings {
@@ -282,7 +290,7 @@ export const api = {
   retryLongform: (id: number) => request<LongformT>("POST", `/longform/${id}/retry`),
   removeLongform: (id: number) => request<void>("DELETE", `/longform/${id}`),
   campaigns: (q: string) => request<CampaignT[]>("GET", "/campaigns" + qs({ q })),
-  parseCampaign: (text: string) => request<Partial<CampaignFields> & { creator: string }>("POST", "/campaigns/parse", { text }),
+  parseCampaign: (text: string) => request<Partial<CampaignFields> & { creator: string; other_rules?: string[] }>("POST", "/campaigns/parse", { text }),
   addCampaign: (b: CampaignFields) => request<CampaignT>("POST", "/campaigns", b),
   updateCampaign: (id: number, b: CampaignFields) => request<CampaignT>("PATCH", `/campaigns/${id}`, b),
   removeCampaign: (id: number) => request<void>("DELETE", `/campaigns/${id}`),

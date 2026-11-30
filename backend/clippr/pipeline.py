@@ -99,19 +99,25 @@ class Pipeline:
             platform, username, profile = src.platform, src.username, src.profile_url
             mon = load_settings(s).monitoring
             interval = mon.interval_minutes
-        uploads = self.check_uploads(source_id) if platform == "youtube" else 0
         try:
-            posts = self.ctx.fetcher.recent_posts(platform, username, profile, POSTS_PER_CHECK)
-        except FetchError as e:
-            if uploads is not None and re.search(r"does not have a shorts tab|no shorts|does not have any videos", str(e), re.I):
-                posts = []  # a channel with full videos and no Shorts: nothing else to check
-            else:
-                return self._source_failed(source_id, e, interval)
-        return self._take_posts(source_id, platform, username, posts, mon, uploads)
+            uploads = self.check_uploads(source_id) if platform == "youtube" else 0
+            try:
+                posts = self.ctx.fetcher.recent_posts(platform, username, profile, POSTS_PER_CHECK)
+            except FetchError as e:
+                if uploads is not None and re.search(r"does not have a shorts tab|no shorts|does not have any videos", str(e), re.I):
+                    posts = []  # a channel with full videos and no Shorts: nothing else to check
+                else:
+                    return self._source_failed(source_id, e, interval)
+            return self._take_posts(source_id, platform, username, posts, mon, uploads)
+        except Exception as e:  # not just a fetch problem: say so on the account, or the checks fail silently forever
+            log.exception("checking source %s failed", source_id)
+            return self._source_failed(source_id, e, interval)
 
     def _source_failed(self, source_id: int, e: Exception, interval: int) -> dict:
         with self.ctx.db.session() as s:
             src = s.get(SourceAccount, source_id)
+            if not src:
+                return {"error": str(e)}
             src.error_count += 1
             src.last_error = f"Couldn't check this account: {e}"
             # Back off: 2x, 4x, 8x... the normal interval, up to 6 hours.
@@ -144,9 +150,12 @@ class Pipeline:
             with self.ctx.db.session() as s:
                 r = s.get(ReferenceVideo, rid)
                 title, url, thumb = r.title, r.url, r.thumbnail_url
-            events.emit(self.ctx, "production", f"@{username} posted a new video", body=title[:500], priority="low", link=url,
-                        dedupe_key=f"post:{rid}", discord=notify.new_post_message(username, platform, title, url, thumb))
-            self.ctx.jobs.enqueue("clip.build", {"reference_id": rid}, idempotency_key=f"build:{rid}", max_attempts=3)
+            self.ctx.jobs.enqueue("clip.build", {"reference_id": rid}, idempotency_key=f"build:{rid}", max_attempts=3)  # first: a failed ping must never cost the clip
+            try:
+                events.emit(self.ctx, "production", f"@{username} posted a new video", body=title[:500], priority="low", link=url,
+                            dedupe_key=f"post:{rid}", discord=notify.new_post_message(username, platform, title, url, thumb))
+            except Exception:
+                log.exception("couldn't announce the new post %s", rid)
         return {"posts_seen": len(posts), "new": len(new_refs), "baseline": first, "uploads": uploads or 0}
 
     def check_uploads(self, source_id: int) -> int | None:
@@ -523,6 +532,9 @@ class Pipeline:
         except TooShort as e:  # not retried: the footage won't get longer
             self._set(rid, "no_match", str(e))
             return {"status": "too_short"}
+        except Exception as e:  # never leave the post saying "processing" once the build has died (the job retries it)
+            self._set(rid, "failed", f"Something went wrong: {type(e).__name__}: {e}"[:300])
+            raise
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
@@ -1827,6 +1839,7 @@ def register(ctx: Any) -> Pipeline:
     # Long searches are fine as long as they keep moving.
     q.time_limits = {"longform.make": 20 * 60, "clip.build": 20 * 60, "clip.rerender": 20 * 60, "intake.link": 10 * 60, "source.check": 10 * 60}
     q.on_timeout = {
+        "source.check": lambda pl: p._source_failed(pl["source_id"], TimeoutError("it stopped responding"), 10),
         "longform.make": lambda pl: p._lf(pl["longform_id"], "failed", "This stopped making progress for 20 minutes (most likely a download froze). Press Retry."),
         "clip.build": lambda pl: p._set(pl["reference_id"], "failed", "This stopped making progress for 20 minutes (most likely a download froze). Press Retry to try again."),
         "clip.rerender": lambda pl: p._render_stuck(pl.get("output_ids") or []),

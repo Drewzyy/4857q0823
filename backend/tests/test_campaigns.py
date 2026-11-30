@@ -115,7 +115,7 @@ def body(creator_id, **kw) -> dict:
 def test_add_search_edit_and_delete(ctx, client):
     lacy = client.post("/api/creators", json={"name": "Lacy"}).json()["id"]
     assert client.post("/api/campaigns", json=body(lacy, tag="Bad Tag")).status_code == 422
-    assert client.post("/api/campaigns", json=body(lacy, name="")).status_code == 422
+    assert client.post("/api/campaigns", json=body(lacy, clip_rules={"min_seconds": 99999})).status_code == 422  # formats are checked, nothing is required
     assert client.post("/api/campaigns", json=body(lacy, join_url="javascript:alert(1)")).status_code == 422
     assert client.post("/api/campaigns", json=body(999)).status_code == 422
     assert client.post("/api/campaigns", json=body(lacy, destination_ids=[999])).status_code == 422

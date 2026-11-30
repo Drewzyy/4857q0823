@@ -178,13 +178,13 @@ def delete_folder(fid: int, s: Session = Depends(db)):
 
 
 # ---------------- source accounts ----------------
-def _page_count(s: Session, src: SourceAccount, pages: list[DestinationAccount] | None = None) -> int:
-    """How many enabled pages this account's clips go to."""
-    from ..routing import source_creator_ids, takes
+def _pages_fed(s: Session, src: SourceAccount, pages: list[DestinationAccount] | None = None) -> list[DestinationAccount]:
+    """The pages this account's clips go to, by the same rule the pipeline uses (routing.fed). An account with no
+    streamer set searches every streamer's streams, so it feeds every page that takes any streamer."""
+    from ..routing import fed, source_creator_ids
 
-    ids = set(source_creator_ids(src))
-    pages = pages if pages is not None else list(s.scalars(select(DestinationAccount).where(DestinationAccount.enabled.is_(True))).unique())
-    return sum(1 for d in pages if not ids or takes(d, ids))
+    pages = pages if pages is not None else list(s.scalars(select(DestinationAccount)).unique())
+    return fed(pages, set(source_creator_ids(src)) or {c for c in s.scalars(select(Creator.id))})
 
 
 class SourceIn(BaseModel):
@@ -221,7 +221,7 @@ def list_sources(q: str = "", creator_id: int | None = None, folder_id: int | No
         stmt = stmt.where(SourceAccount.monitoring == monitoring)
     if platform:
         stmt = stmt.where(SourceAccount.platform == platform)
-    pages = list(s.scalars(select(DestinationAccount).where(DestinationAccount.enabled.is_(True))).unique())
+    pages = list(s.scalars(select(DestinationAccount)).unique())
     seen = dict(s.execute(select(ReferenceVideo.source_id, func.count()).group_by(ReferenceVideo.source_id)).all())
     clipped = dict(s.execute(select(ReferenceVideo.source_id, func.count()).where(ReferenceVideo.status == "ready").group_by(ReferenceVideo.source_id)).all())
     from ..routing import source_creator_ids
@@ -232,7 +232,7 @@ def list_sources(q: str = "", creator_id: int | None = None, folder_id: int | No
         ids = source_creator_ids(x)
         if want_creator is not None and ((want_creator and want_creator not in ids) or (not want_creator and ids)):
             continue
-        d = ser.source(x, _page_count(s, x, pages), by_id)
+        d = ser.source(x, _pages_fed(s, x, pages), by_id)
         if x.baseline_done:
             d["videos_discovered"], d["videos_analyzed"] = seen.get(x.id, 0), clipped.get(x.id, 0)
         out.append(d)
@@ -275,7 +275,7 @@ def add_source(body: SourceIn, s: Session = Depends(db)):
     s.flush()
     s.refresh(src)
     audit(s, "source.added", "source", src.id, {"platform": src.platform, "username": src.username})
-    return ser.source(src, 0, {c.id: c for c in s.scalars(select(Creator))})
+    return ser.source(src, [], {c.id: c for c in s.scalars(select(Creator))})
 
 
 @router.post("/sources/import")
@@ -372,7 +372,7 @@ def update_source(sid: int, body: SourcePatch, s: Session = Depends(db)):
     s.refresh(src)
     if "monitoring" in data:
         audit(s, f"source.{'resumed' if src.monitoring == 'active' else 'paused'}", "source", sid)
-    return ser.source(src, _page_count(s, src), {c.id: c for c in s.scalars(select(Creator))})
+    return ser.source(src, _pages_fed(s, src), {c.id: c for c in s.scalars(select(Creator))})
 
 
 class BulkSource(BaseModel):
@@ -435,6 +435,14 @@ def _handle(h: str) -> str:
     return f"@{h}" if h else ""
 
 
+def _no_twin(s: Session, platform: str, handle: str, own_id: int | None = None) -> None:
+    """One row per account: the same platform and handle (ignoring @ and case) can't be added twice."""
+    key = handle.lstrip("@").lower()
+    if key and any(d.id != own_id and d.platform == platform and (d.handle or "").lstrip("@").lower() == key
+                   for d in s.scalars(select(DestinationAccount)).unique()):
+        raise ApiError(409, "duplicate", f"{handle} is already added as a {platform} page")
+
+
 def _dest_ids(s: Session, ids: list[int]) -> list[int]:
     ids = list(dict.fromkeys(int(i) for i in ids))
     for i in ids:
@@ -458,6 +466,7 @@ def add_destination_draft(body: DestinationDraftIn, s: Session = Depends(db)):
     if body.platform not in DESTINATION_PLATFORMS:
         raise ApiError(422, "validation", "Unsupported platform")
     ids = _dest_ids(s, body.creator_ids if body.creator_ids is not None else ([body.creator_id] if body.creator_id else []))
+    _no_twin(s, body.platform, _handle(body.handle))
     d = DestinationAccount(platform=body.platform, external_id=f"manual:{uuid.uuid4().hex}", display_name=body.display_name.strip(),
                            handle=_handle(body.handle), creator_id=ids[0] if ids else None, creator_ids=ids,
                            settings=default_destination_settings(body.platform, _handle(body.handle)))
@@ -493,6 +502,7 @@ def update_destination(did: int, body: DestinationPatch, s: Session = Depends(db
         d.settings = new
     if "handle" in data:
         data["handle"] = _handle(data["handle"])
+        _no_twin(s, d.platform, data["handle"], d.id)
     if "display_name" in data:
         data["display_name"] = data["display_name"].strip()
     for k, v in data.items():

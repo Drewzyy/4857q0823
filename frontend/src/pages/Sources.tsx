@@ -49,7 +49,7 @@ export default function Sources() {
             {streamers.data!.map((s) => {
               const last = s.channels.map((c) => c.last_check).filter(Boolean).sort().pop() ?? null;
               // A channel link can be watched; a link to one past broadcast (twitch.tv/videos/…) or YouTube can't.
-              const watchable = s.links.some((l) => ["twitch", "kick"].includes(linkPlatform(l)) && !/\/videos?\/[\w-]/i.test(l));
+              const watchable = s.links.some((l) => ["twitch", "kick", "youtube"].includes(linkPlatform(l)) && !/\/videos?\/[\w-]|watch\?v=|youtu\.be\//i.test(l));
               const error = s.channels.find((c) => c.error)?.error;
               return (
                 <tr key={s.id}>
@@ -172,6 +172,9 @@ function OtherAccounts({ list, onChange, fail }: { list: Source[]; onChange: () 
         <div key={s.id} className="list-row small">
           <PlatformBadge platform={s.platform} /><strong>@{s.username}</strong>
           <span className="faint">{s.creators.map((c) => c.name).join(", ") || "No streamer"}</span>
+          <span className={s.pages.length ? "faint" : ""} style={s.pages.length ? undefined : { color: "var(--warn)" }}
+            title="Pages this account's clips go to (the same rule the clip maker uses)">
+            {s.pages.length ? `Posts to ${s.pages.map((d) => d.handle || d.display_name).join(", ")}` : "No page takes its clips"}</span>
           <span className="spacer" /><span className="faint">{relTime(s.last_synced_at)}</span>
           <Toggle label={`Watch @${s.username}`} checked={s.monitoring === "active"}
             onChange={async (v) => { try { await api.updateSource(s.id, { monitoring: v ? "active" : "paused" }); onChange(); } catch (e) { fail(e); } }} />

@@ -104,8 +104,9 @@ def build(platform: str, title: str, tags_from: str, settings: dict, game: str =
     source post's). It never repeats the title or the headline on the video, and has no emoji. YouTube shows
     the title separately. streamer: the streamer's handle (their stream channel name), for @ and #."""
     who = handle(streamer)
-    # learned_tags: the hashtags your own clips use most (style.py), right after #fyp #funny.
-    tags = _tags([f"#{who}" if who else "", game_tag(game).lower(), *DEFAULT_TAGS, *(settings.get("learned_tags") or [])],
+    # rules["learned"]: the tags that did best on this streamer's own posts (campaigns.learned_hashtags); learned_tags: the
+    # ones your own clips use most (style.py). Both come right after #fyp #funny.
+    tags = _tags([f"#{who}" if who else "", game_tag(game).lower(), *DEFAULT_TAGS, *((rules or {}).get("learned") or []), *(settings.get("learned_tags") or [])],
                  settings.get("hashtags") or [],
                  original_hashtags(tags_from), platform)
     parts = [settings.get("default_caption", "").strip(), " ".join(([f"@{who}"] if who and platform != "youtube" else []) + tags)]

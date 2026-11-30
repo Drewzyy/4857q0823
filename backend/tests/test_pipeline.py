@@ -1057,3 +1057,38 @@ def test_a_streamers_youtube_channel_is_watched_for_new_videos(env):
     st = c.post("/api/streamers", json={"name": "Kai", "links": ["https://www.twitch.tv/kaicenat", "https://www.youtube.com/@kaicenat"],
                                         "permission": True}).json()
     assert sorted(ch["platform"] for ch in st["channels"]) == ["twitch", "youtube"]
+
+
+def test_a_broken_check_is_shown_on_the_account_and_a_failed_ping_never_costs_the_clip(env, monkeypatch):
+    from clippr import events
+    ctx, c, fake = env
+    _, sid, *_ = setup_accounts(c, permission=False)
+    fake.posts = []
+    ctx.pipeline.check_source(sid)
+    # Not a download problem: before, this killed the job and the account showed nothing.
+    monkeypatch.setattr(fake, "recent_posts", lambda *a: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert "boom" in ctx.pipeline.check_source(sid)["error"]
+    src = c.get("/api/sources").json()[0]
+    assert "boom" in src["last_error"]
+    # A new post whose announcement fails is still queued to be built.
+    monkeypatch.undo()
+    monkeypatch.setattr(events, "emit", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("discord down")))
+    fake.posts = [RemotePost("p9", "https://www.tiktok.com/@a.clips/video/p9", "x")]
+    assert ctx.pipeline.check_source(sid)["new"] == 1
+    assert drain(ctx) >= 1
+    assert c.get("/api/references").json()[0]["status"] == "needs_setup"  # it was built (no permission given), not stuck on "new"
+
+
+def test_dashboard_says_why_a_source_made_nothing(env):
+    from clippr.models import ReferenceVideo
+    ctx, c, fake = env
+    _, sid, *_ = setup_accounts(c)
+    with ctx.db.session() as s:
+        for i, (status, why) in enumerate([("no_match", "Didn't pass the screener: too little said"), ("no_match", "Didn't pass the screener: too little said"),
+                                           ("no_match", "Too short to make a clip: only 12 s of footage (at least 20 s)"), ("ready", "Ready")]):
+            s.add(ReferenceVideo(source_id=sid, platform="tiktok", external_id=f"e{i}", url=f"u{i}", title="t", status=status, status_detail=why))
+    d = c.get("/api/dashboard").json()
+    row = next(x for x in d["sources"] if x["id"] == sid)
+    assert row["found"] == 4 and row["counts"] == {"no_match": 3, "ready": 1} and row["pages"] == 2
+    assert row["why"][0] == {"reason": "Didn't pass the screener: too little said", "count": 2}
+    assert d["today"] == {"clips_made": 0, "waiting_review": 0, "posted": 0} and d["next_posts"] == [] and d["errors"] == []

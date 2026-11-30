@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from . import describe, events
 from .api.analytics import latest_snapshots
 from .audit import audit
-from .models import Campaign, CampaignClip, Clip, ClipOutput, utcnow
+from .models import Campaign, CampaignClip, Clip, ClipOutput, Creator, utcnow
 
 _PLATFORM_WORDS = {"tiktok": "tiktok", "tik tok": "tiktok", "instagram": "instagram", "youtube": "youtube", "x": "x", "twitter": "x"}
 _UNITS = {"k": 1_000, "m": 1_000_000, "": 1}
@@ -96,6 +96,25 @@ def _clip_rules(lines: list[str], creator: str) -> dict:
             "focus_creator": said(r"\b(?:main|primary|central) focus\b|\b(?:creator|streamer)\b[^\n.]{0,50}\b(?:appear|featured?|visible|on[- ]screen|shown|present|in (?:the|your) (?:video|edit|clip))")}
 
 
+_MAPPED = re.compile(r"hashtag|#\w|mention|platform|tiktok|instagram|youtube|min(?:imum)? views|MVR|audience|join|discord|requirements|"
+                     r"seconds|minutes|\blength|duration|logo|watermark|english|creator|streamer|within|campaign information", re.I)
+_RULEISH = re.compile(r"\b(?:must|don['’]?t|do not|never|no|banned|prohibited|not allowed|payout|CPM|per 1,?000|paid|bonus|deadline|only|required?)\b", re.I)
+
+
+def _other_rules(lines: list[str], pool_line: str) -> list[str]:
+    """Rule lines the fields above can't hold (payout, banned content, ...), so nothing in the post is lost."""
+    out = []
+    for l in lines:
+        item = re.sub(r"^[^\w$@#]*(?:\d+[.)]\s+)?", "", l).strip(" *_")
+        if 12 <= len(item) <= 300 and l != pool_line and (_ITEM.match(l) or _RULEISH.search(l)) and not _MAPPED.search(l):
+            out.append(item)
+    return list(dict.fromkeys(out))[:30]
+
+
+def slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40].strip("-") or "campaign"
+
+
 def parse(text: str) -> dict:
     """The fields of a pasted campaign post, in whatever layout (bullets, numbered lists, markdown, plain lines).
     Anything it can't find is left empty, for you to fill in."""
@@ -106,13 +125,17 @@ def parse(text: str) -> dict:
     pool_line = next((l for l in lines if re.search(r"pool|prize|budget|total", l, re.I) and "$" in l), "")
     pool = re.search(r"\$\s?\d[\d,]*(?:\.\d+)?[kKmM]?(?!\w)", pool_line or text)
     creator = _section("creator|streamer", lines, must_follow=True)
-    where = _section(r"(?:eligible )?platforms?", lines)
+    where = _section(r"(?:eligible )?platforms?", lines) or " ".join(l for l in lines if re.search(r"allowed|only|eligible|post(?:ed)? (?:on|to)|upload", l, re.I))
     views = next((m for p in (r"(?:min(?:imum)?\.? views|MVR)[^\d]{0,40}(\d[\d,]*(?:\.\d+)?)([kKmM])?(?!\w)",
                               r"min(?:imum)?\.?(?: of)?\s*(\d[\d,]*(?:\.\d+)?)([kKmM])?\s*views",
                               r"(\d[\d,]*(?:\.\d+)?)([kKmM])?\s*views?\s*(?:min(?:imum)?|required)") if (m := re.search(p, text, re.I))), None)
-    start = re.search(r"(?:beginning|starting|begins?|from|since)\s+(?:on\s+)?([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})", text, re.I)
+    date_at = r"(?:on\s+)?([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})"
+    start = re.search(rf"(?:start date|beginning|starting|begins?|from|since)[:\s]+{date_at}", text, re.I)
+    end = re.search(rf"(?:end date|ends?|ending|deadline|until|through)[:\s]+{date_at}", text, re.I)
     within = re.search(r"within\s+(\d+)\s*(minutes?|mins?|hours?|hrs?)", text, re.I)
     caption, _ = _names(lines, creator)
+    caption += [h for l in lines if re.search(r"caption|description|tag|mention|include", l, re.I) and not _NEGATED.search(l) for h in re.findall(r"(?<![\w@])@\w+", l)]
+    caption = list(dict.fromkeys(caption))
     footage = _section(r"what to look for|looking for|approved (?:footage|content)|footage", lines)
     skip = {creator.upper(), *(n.upper() for n in caption)}
     out = {"name": re.sub(r"\s+", " ", name).strip(), "pool": re.sub(r"\s", "", pool.group()) if pool else "", "creator": creator,
@@ -121,16 +144,17 @@ def parse(text: str) -> dict:
            "audience": _section("audience", lines), "required_hashtags": _hashtags(lines), "must_mention": caption,
            # Capitalized names like GTA or "Grand Theft Auto" in what to look for: the footage has to be about one of them
            "keywords": list(dict.fromkeys(k for k in [*re.findall(r"\b[A-Z][A-Z0-9]{2,7}\b", footage), *re.findall(r"[\"“]([^\"”]{3,30})[\"”]", footage)] if k.upper() not in skip | _NOT_NAMES)),
-           "footage_from": None, "clip_rules": _clip_rules(lines, creator),
+           "footage_from": None, "ends_at": None, "clip_rules": _clip_rules(lines, creator),
            "submit_within_minutes": int(within.group(1)) * (60 if within.group(2).lower().startswith("h") else 1) if within else None,
            "join_url": "", "discord_url": "", "guidelines_url": "", "rules": text.strip()}
-    if start:
-        for fmt in ("%B", "%b"):
+    for key, m in (("footage_from", start), ("ends_at", end)):
+        for fmt in ("%B", "%b") if m else ():
             try:
-                out["footage_from"] = datetime.strptime(f"{start.group(1)} {start.group(2)} {start.group(3)}", f"{fmt} %d %Y").date()
+                out[key] = datetime.strptime(f"{m.group(1)} {m.group(2)} {m.group(3)}", f"{fmt} %d %Y").date()
                 break
             except ValueError:
                 continue
+    out["other_rules"] = _other_rules(lines, pool_line)
     for label, url in re.findall(r"(?:\[([^\]]*)\]\()?(https?://[^\s)\]]+)", text):
         url = url.rstrip(".,;")
         kind = "discord_url" if re.search(r"discord\.(?:com/invite|gg)/", url) else \
@@ -210,7 +234,26 @@ def caption_rules(s: Session, clip: Clip) -> dict:
     mine = (clip.creator.caption_rules or {}) if clip.creator else {}
     sets = [mine, *(_rules(c) for c in s.scalars(select(Campaign).join(CampaignClip).where(
         CampaignClip.clip_id == clip.id, Campaign.status == "live")).unique())]
-    return {"extra": mine.get("extra", ""), **{k: list(dict.fromkeys(x for r in sets for x in r.get(k) or [])) for k in ("hashtags", "mention")}}
+    return {"extra": mine.get("extra", ""), **{k: list(dict.fromkeys(x for r in sets for x in r.get(k) or [])) for k in ("hashtags", "mention")},
+            "learned": learned_hashtags(s, clip.creator_id)}
+
+
+def learned_hashtags(s: Session, creator_id: int | None, top: int = 3) -> list[str]:
+    """The extra hashtags that did best on this streamer's own posted videos: a tag used on at least 2 of them, ranked by
+    the average of their latest views (ties by name). The streamer's own tag, #fyp-style tags and the game are left out
+    (describe.build adds those); nothing is learned from fewer than 2 posts, so a new streamer gets the defaults."""
+    if not creator_id:
+        return []
+    outs = list(s.scalars(select(ClipOutput).join(Clip).where(Clip.creator_id == creator_id, ClipOutput.post_url.is_not(None), ClipOutput.post_url != "")).unique())
+    snaps = latest_snapshots(s, [o.id for o in outs])
+    views: dict[str, list[int]] = {}
+    for o in outs:
+        for t in {t.lower() for t in describe.original_hashtags(o.description)}:
+            if o.id in snaps and t not in describe.GENERIC_TAGS and t not in describe.DEFAULT_TAGS:
+                views.setdefault(t, []).append(snaps[o.id].views or 0)
+    handle = describe.handle(s.get(Creator, creator_id).name)
+    best = sorted(((sum(v) / len(v), t) for t, v in views.items() if len(v) >= 2 and t != f"#{handle}"), key=lambda x: (-x[0], x[1]))
+    return [t for _, t in best[:top]]
 
 
 def merge_clip_rules(cs) -> dict:
@@ -251,14 +294,18 @@ def tag(s: Session, c: Campaign, clip: Clip, added_by: str) -> CampaignClip:
         return link
     link = CampaignClip(campaign_id=c.id, clip_id=clip.id, added_by=added_by)
     s.add(link)
+    apply_caption_rules(s, c, clip)
+    audit(s, "campaign.clip_tagged", "campaign", c.id, {"clip": clip.id, "by": added_by})
+    return link
+
+
+def apply_caption_rules(s: Session, c: Campaign, clip: Clip) -> None:
     for o in s.scalars(select(ClipOutput).where(ClipOutput.clip_id == clip.id, ClipOutput.status == "ready")).unique():
         if not o.post_url:
             new = describe.apply_rules(o.description, _rules(c), o.platform, o.title)
             if new != o.description and o.review == "approved":
                 o.review = "pending"  # an approval was for the exact caption
             o.description = new
-    audit(s, "campaign.clip_tagged", "campaign", c.id, {"clip": clip.id, "by": added_by})
-    return link
 
 
 def auto_tag(s: Session, clip: Clip) -> None:
@@ -266,6 +313,26 @@ def auto_tag(s: Session, clip: Clip) -> None:
     for c in s.scalars(select(Campaign).where(Campaign.status == "live")).unique():
         if matches(c, clip):
             tag(s, c, clip, "auto")
+
+
+def refit(s: Session, c: Campaign, jobs) -> int:
+    """A campaign was added or changed: tag the ready clips that now fit it, put its caption rules on the tagged page
+    videos not posted yet, and cut again the tagged clips whose length or title break its video rules (recut_clip
+    leaves a clip you edited yourself alone). Returns how many clips were queued."""
+    if c.status != "live":
+        return 0
+    if c.creator_id:
+        for clip in s.scalars(select(Clip).where(Clip.creator_id == c.creator_id, Clip.status == "ready").order_by(Clip.created_at.desc()).limit(200)).unique():
+            if matches(c, clip):
+                tag(s, c, clip, "auto")
+    s.flush()
+    queued = 0
+    for clip in s.scalars(select(Clip).join(CampaignClip).where(CampaignClip.campaign_id == c.id, Clip.status == "ready")).unique():
+        apply_caption_rules(s, c, clip)
+        if clip.edit and not complies(clip, clip_rules_of(s, clip)):
+            queued += bool(jobs.enqueue("clip.recut", {"clip_id": clip.id}, max_attempts=1, session=s))
+    jobs.enqueue("campaigns.check", {}, max_attempts=1, session=s)
+    return queued
 
 
 # ---------- telling you ----------

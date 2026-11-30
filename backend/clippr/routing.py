@@ -50,10 +50,28 @@ def fits(kinds, kind: str) -> bool:
     return kind in kinds or (kind == "gaming" and "regular" in kinds)
 
 
+def account_key(d: DestinationAccount) -> tuple[str, str] | None:
+    """Which account a page is: platform + handle without @ and case. None when it has no handle yet."""
+    h = (d.handle or "").strip().lstrip("@").lower()
+    return (d.platform, h) if h else None
+
+
+def fed(pages: list[DestinationAccount], creator_ids: set[int], kind: str | None = None) -> list[DestinationAccount]:
+    """Of these pages, the enabled ones that take clips of any of these streamers (with kind, of that kind), one per
+    account: two rows for the same platform and handle never mean two videos."""
+    out, seen = [], set()
+    for d in pages:
+        key = account_key(d)
+        if (d.enabled and takes(d, creator_ids) and (kind is None or fits(page_kinds(d), kind))
+                and not (d.settings or {}).get("feeds_from") and (key is None or key not in seen)):  # fed pages get only the best
+            out.append(d)
+            seen.add(key)
+    return out
+
+
 def pages_for(s: Session, creator_ids: set[int], kind: str | None = None) -> list[DestinationAccount]:
     """Enabled pages that take clips of any of these streamers; with kind, only pages taking that kind of clip."""
-    return [d for d in s.scalars(select(DestinationAccount).where(DestinationAccount.enabled.is_(True))).unique()
-            if takes(d, creator_ids) and (kind is None or fits(page_kinds(d), kind)) and not (d.settings or {}).get("feeds_from")]  # fed pages get only the best
+    return fed(list(s.scalars(select(DestinationAccount).order_by(DestinationAccount.id)).unique()), creator_ids, kind)
 
 
 def for_kind(pages: list, kind: str, fallback: str) -> list:

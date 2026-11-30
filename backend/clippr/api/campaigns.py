@@ -71,8 +71,9 @@ class CampaignPatch(BaseModel):
 
 
 class CampaignIn(CampaignPatch):
-    name: str = Field(min_length=1, max_length=200)
-    tag: str = Field(pattern=r"^[a-z0-9-]{2,40}$")
+    """Only the formats are checked: a campaign with no name takes one from its pasted text, and no tag is made from the name."""
+    name: str = Field("", max_length=200)
+    tag: str = Field("", pattern=r"^([a-z0-9-]{2,40})?$")
     creator_id: int | None = None
 
 
@@ -116,18 +117,24 @@ def parse_post(body: ParseIn, s: Session = Depends(db)):
 
 
 @router.post("/campaigns", status_code=201)
-def add_campaign(body: CampaignIn, s: Session = Depends(db)):
+def add_campaign(body: CampaignIn, c=Depends(ctx), s: Session = Depends(db)):
     data = body.model_dump()
+    data["name"] = data["name"].strip() or next((l.strip(" #*_\t") for l in data["rules"].splitlines() if l.strip(" #*_\t")), "")[:200] or "Campaign"
+    if not data["tag"]:  # one made from the name takes a number when it clashes; one you typed is a conflict (_check)
+        base = campaigns.slug(data["name"])
+        taken = set(s.scalars(select(Campaign.tag).where(Campaign.tag.startswith(base))))
+        data["tag"] = next(t for t in (base, *(f"{base[:36]}-{i}" for i in range(2, 1000))) if t not in taken)
     _check(s, data)
-    c = Campaign(**data)
-    s.add(c)
+    camp = Campaign(**data)
+    s.add(camp)
     s.flush()
-    audit(s, "campaign.added", "campaign", c.id, {"tag": c.tag})
-    return _out(s, c)
+    audit(s, "campaign.added", "campaign", camp.id, {"tag": camp.tag})
+    campaigns.refit(s, camp, c.jobs)
+    return _out(s, camp)
 
 
 @router.patch("/campaigns/{cid}")
-def edit_campaign(cid: int, body: CampaignUpdate, s: Session = Depends(db)):
+def edit_campaign(cid: int, body: CampaignUpdate, jc=Depends(ctx), s: Session = Depends(db)):
     c = get_or_404(s, Campaign, cid, "Campaign")
     data = {k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None or k in ("footage_from", "ends_at", "submit_within_minutes", "creator_id")}
     _check(s, data, cid)
@@ -135,6 +142,7 @@ def edit_campaign(cid: int, body: CampaignUpdate, s: Session = Depends(db)):
         setattr(c, k, v)
     audit(s, "campaign.edited", "campaign", cid, {"fields": sorted(data)})
     s.flush()
+    campaigns.refit(s, c, jc.jobs)
     return _out(s, c)
 
 

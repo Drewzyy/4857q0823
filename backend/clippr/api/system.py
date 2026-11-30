@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -99,10 +100,75 @@ def dashboard(c=Depends(ctx), s: Session = Depends(db)):
             "errors": count(select(func.count()).select_from(SourceAccount).where(SourceAccount.last_error.is_not(None))),
             "retention_days": load_settings(s).storage.retention_days,
         },
+        "today": _today(s), "sources": _pipeline_by_source(s, week_ago), "next_posts": _next_posts(s), "errors": _recent_errors(s, week_ago),
+        "offline": not c.jobs.online(),
         "storage": {"data_dir": str(c.config.data_dir), "used_bytes": _dir_size(c.config.data_dir),
                     "disk_free_bytes": disk.free, "disk_total_bytes": disk.total},
         "secret_backend": c.secrets.name,
     }
+
+
+def _pipeline_by_source(s: Session, week_ago) -> list[dict]:
+    """Per watched account: when it was last checked, what the last week's posts turned into, and why the rest
+    made no clip (each post's own status_detail, e.g. "Didn't pass the screener: too little said")."""
+    from .accounts import _pages_fed
+
+    pages = list(s.scalars(select(DestinationAccount)).unique())
+    by_src: dict[int, list] = {}
+    for r in s.scalars(select(ReferenceVideo).where(ReferenceVideo.source_id.is_not(None), ReferenceVideo.status != "baseline",
+                                                    ReferenceVideo.created_at >= week_ago)):
+        by_src.setdefault(r.source_id, []).append(r)
+    out = []
+    for src in s.scalars(select(SourceAccount).where(SourceAccount.platform.in_(MONITORABLE)).order_by(SourceAccount.username)).unique():
+        refs = by_src.get(src.id, [])
+        counts: dict[str, int] = {}
+        why: dict[str, list] = {}  # reason without its numbers -> [first example, how many]
+        for r in refs:
+            counts[r.status] = counts.get(r.status, 0) + 1
+            if r.status in ("no_match", "failed", "needs_setup", "duplicate"):
+                text = (r.status_detail or r.status)[:140]
+                why.setdefault(re.sub(r"\d+", "#", text), [text, 0])[1] += 1
+        out.append({"id": src.id, "platform": src.platform, "username": src.username, "monitoring": src.monitoring,
+                    "last_checked": src.last_synced_at, "next_check": src.next_check_at, "error": src.last_error,
+                    "pages": len(_pages_fed(s, src, pages)), "found": len(refs), "counts": counts,
+                    "why": [{"reason": v[0], "count": v[1]} for v in sorted(why.values(), key=lambda v: -v[1])[:3]]})
+    return out
+
+
+def _today(s: Session) -> dict:
+    from datetime import datetime, timezone
+
+    start = datetime.now(timezone.utc).astimezone().replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    n = lambda stmt: s.scalar(stmt) or 0  # noqa: E731
+    return {"clips_made": n(select(func.count()).select_from(Clip).where(Clip.created_at >= start)),
+            "waiting_review": n(select(func.count()).select_from(ClipOutput).where(ClipOutput.status == "ready", ClipOutput.review == "pending")),
+            "posted": n(select(func.count()).select_from(ClipOutput).where(ClipOutput.status == "uploaded", ClipOutput.uploaded_at >= start))}
+
+
+def _next_posts(s: Session, limit: int = 5) -> list[dict]:
+    """Approved videos still to post: per page the first one, and the earliest time it goes out (spacing and posting hours)."""
+    from datetime import datetime, timedelta, timezone
+
+    from ..posting import in_window
+
+    cfg, now = load_settings(s).posting, datetime.now(timezone.utc)
+    rows, seen = [], set()
+    for o in s.scalars(select(ClipOutput).where(ClipOutput.review == "approved", ClipOutput.status == "ready", ClipOutput.post_url.is_(None))
+                       .order_by(ClipOutput.scheduled_at.is_(None), ClipOutput.scheduled_at, ClipOutput.id)).unique():
+        if o.destination_id in seen:
+            continue
+        seen.add(o.destination_id)
+        last = s.scalar(select(func.max(ClipOutput.uploaded_at)).where(ClipOutput.destination_id == o.destination_id, ClipOutput.status == "uploaded"))
+        at = in_window(max(now, last + timedelta(minutes=cfg.spacing_minutes) if last else now, o.scheduled_at or now), cfg)
+        rows.append({"output_id": o.id, "title": o.title[:80], "page": o.destination.handle or o.destination.display_name if o.destination else o.platform,
+                     "platform": o.platform, "at": at})
+    return sorted(rows, key=lambda r: r["at"])[:limit]
+
+
+def _recent_errors(s: Session, week_ago, limit: int = 5) -> list[dict]:
+    rows = s.scalars(select(ReferenceVideo).where(ReferenceVideo.status.in_(("failed", "needs_setup")), ReferenceVideo.updated_at >= week_ago)
+                     .order_by(ReferenceVideo.updated_at.desc()).limit(limit)).unique()
+    return [{"id": r.id, "at": r.updated_at, "status": r.status, "detail": r.status_detail, "source": r.source.username if r.source else None} for r in rows]
 
 
 def load_settings(s: Session) -> AppSettings:

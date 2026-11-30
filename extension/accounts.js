@@ -55,7 +55,7 @@ async function renderAccounts(box, compact) {
     if (st.light !== "green") {
       const b = document.createElement("button");
       b.textContent = st.light === "grey" ? "Sign in" : "Open";
-      b.onclick = () => chrome.tabs.create({ url: st.light === "grey" ? LOGIN_PAGES[acc.platform] : acc.upload_page });
+      b.onclick = () => chrome.runtime.sendMessage({ type: "open", platform: acc.platform, url: st.light === "grey" ? LOGIN_PAGES[acc.platform] : acc.upload_page });
       row.append(b);
     }
     if (!compact) {

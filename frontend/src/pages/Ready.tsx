@@ -384,7 +384,12 @@ function PagePicker({ clip, onChange, toast }: { clip: ClipT; onChange: () => vo
   const { data } = useQuery({ queryKey: ["destinations"], queryFn: api.destinations, staleTime: 60_000 });
   const [busy, setBusy] = useState<number | null>(null);
   const live = clip.outputs.filter((o) => o.status === "ready" || o.status === "uploaded");
-  const pages = (data ?? []).filter((d) => d.enabled);
+  // One entry per account (platform + handle, ignoring @ and case), whatever rows exist underneath.
+  const seen = new Set<string>();
+  const pages = (data ?? []).filter((d) => {
+    const key = d.handle ? `${d.platform}:${d.handle.replace(/^@/, "").toLowerCase()}` : `id:${d.id}`;
+    return d.enabled && !seen.has(key) && !!seen.add(key);
+  });
   if (!pages.length) return null;
   const flip = async (id: number, on: boolean) => {
     setBusy(id);
@@ -402,6 +407,7 @@ function PagePicker({ clip, onChange, toast }: { clip: ClipT; onChange: () => vo
             <input type="checkbox" checked={mine.length > 0} disabled={busy !== null || posted || (!mine.length && !clip.editable)}
               onChange={(e) => void flip(d.id, e.target.checked)} />
             <Avatar url={d.avatar_url} platform={d.platform} />{d.display_name || d.handle}
+            <span className="faint">{[PLATFORM_LABEL[d.platform], d.handle].filter(Boolean).join(" ")}</span>
           </label>);
       })}
     </div>

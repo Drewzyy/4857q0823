@@ -39,7 +39,7 @@ test("add a campaign from its pasted post, find it by tag, then delete it", asyn
   await expect(page.getByText("Lacy isn't one of your streamers yet. Pick one below.")).toBeVisible();
 
   const save = box.getByRole("button", { name: "Save" });
-  await expect(save).toBeDisabled();  // it needs a tag
+  await expect(box.getByText("Other rules kept as notes")).toBeVisible();
   await box.getByLabel("Tag", { exact: true }).fill("lacy-gta");
   await box.getByLabel("Streamer", { exact: true }).selectOption({ label: "Streamer A" });
   await save.click();

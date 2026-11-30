@@ -688,9 +688,15 @@ def test_vyral_opens_the_upload_page_of_each_site_you_post_to(ctx, tmp_path, mon
     monkeypatch.setattr(subprocess, "run", lambda cmd, **k: opened.append(cmd[-1]))
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, **k: opened.append(cmd[-1]))
     monkeypatch.setattr(webbrowser, "open", opened.append)
+    monkeypatch.setattr(companion, "_beats", {})
     with ctx.db.session() as s:
         assert companion.open_sites(s) == [companion.UPLOAD_PAGES["tiktok"]]
     assert opened == [companion.UPLOAD_PAGES["tiktok"]]
+    companion.heartbeat({"instance": "a"})  # the extension is connected: it opens its own pages, Vyral opens none
+    opened.clear()
+    with ctx.db.session() as s:
+        assert companion.open_sites(s) == [] and opened == []
+    assert companion.heartbeat({"instance": "a"}).get("open_pages")
 
 
 def _pages_and_gaming_clip(ctx, tmp_path, posted=False):

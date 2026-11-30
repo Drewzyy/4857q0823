@@ -85,6 +85,7 @@ function newer(a, b) {
 }
 
 async function tick() {
+  await sweep();
   await heartbeat();
   const cfg = await settings();
   if (!cfg.enabled || cfg.paused || !cfg.token) return;
@@ -105,10 +106,7 @@ async function start(next, why) {
   if (starting || (await chrome.storage.session.get("job")).job) return;
   starting = true;
   try {
-    // One tab per post: reuse a tab already on that site's upload page instead of opening another.
-    const host = new URL(next.upload_page).hostname;
-    const same = (await chrome.tabs.query({})).find((t) => { try { return new URL(t.url || "").hostname === host; } catch { return false; } });
-    const tab = same ? await chrome.tabs.update(same.id, { url: next.upload_page, active: true }) : await chrome.tabs.create({ url: next.upload_page, active: true });
+    const tab = await openSiteTab(next.upload_page, { active: true, navigate: true, own: true }); // one tab per site, reused for every post
     await chrome.storage.session.set({ job: { ...next, tab: tab.id, started: Date.now() } });
     await note(`Posting to ${next.destination?.name || next.platform}${next.auto ? " (Auto-post)" : ": fill-in, you press Post"}`);
   } finally { starting = false; }
@@ -142,8 +140,9 @@ async function waitLoop() {
 async function finish(job, result) {
   const cfg = await settings();
   await chrome.storage.session.remove("job");
-  // Done with it either way (the reason is in the popup and in Vyral): close the tab so tabs don't pile up.
-  setTimeout(() => chrome.tabs.remove(job.tab).catch(() => {}), result.posted ? 8000 : 3000);
+  // Done with it either way (the reason is in the popup and in Vyral): close the tab so tabs don't pile up. An alarm,
+  // not a timer: the worker can be stopped before a timer fires. A tab waiting on you (login, captcha) stays.
+  await closeLater(job.tab, result.posted ? 8000 : 3000);
   try {
     await call(cfg, "/companion/result", { method: "POST", body: JSON.stringify({ output_id: job.output_id, ...result }) });
   } catch (e) { await note(`Couldn't tell Vyral: ${e.message}`); }
@@ -166,6 +165,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       reply(true);
     } else if (msg.type === "attention" && job) { // a captcha, a login, or waiting for you to press Post
       notify("Vyral Companion needs you", msg.text);
+      if (sender.tab && sender.tab.id === job.tab) await updateOwned(job.tab, (t) => { t.att = Date.now(); });
       try { // and a Discord ping from Vyral, so it reaches your phone
         await call(await settings(), "/companion/result", { method: "POST",
           body: JSON.stringify({ output_id: job.output_id, attention: true, stopped: !!msg.stopped, text: msg.text }) });
@@ -183,6 +183,9 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       reply(true);
     } else if (msg.type === "accounts") {
       reply(await accounts());
+    } else if (msg.type === "open") { // Sign in / Open buttons: the site's tab if there is one, else one new tab
+      if (SITES.includes(msg.platform) && /^https:\/\//.test(msg.url) && SITE_OF[siteOf(msg.url)] === msg.platform) await openSiteTab(msg.url, { active: true, navigate: true });
+      reply(true);
     } else if (msg.type === "refresh") {
       await refresh();
       reply(true);
@@ -221,9 +224,83 @@ chrome.runtime.onConnect.addListener((port) => {
 });
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
+  await updateOwned(tabId, () => null);
   const { job } = await chrome.storage.session.get("job");
   if (job && job.tab === tabId) await finish(job, { posted: false, reason: "The upload tab was closed" });
 });
+
+// ---- Tabs Vyral opened: at most one per site in this profile, reused for every post, closed when no longer needed ----
+// Their ids are kept in chrome.storage.local ("owned": id -> {site, at, closeAt?, att?}) so a restarted worker or a reloaded
+// extension still knows them. A tab you opened yourself is reused when it's on the site but never closed by us.
+const SITE_OF = { "tiktok.com": "tiktok", "instagram.com": "instagram", "youtube.com": "youtube" };
+const GRACE_MS = 5 * 60 * 1000; // a tab we opened stays this long before an idle sweep may close it
+const WAITING_MS = 2 * 60 * 60 * 1000; // a tab waiting on you (login, captcha) is left alone this long
+const siteOf = (url) => { // youtube.com, studio.youtube.com and Google's sign-in page are one site
+  try { const h = new URL(url || "").hostname.replace(/^(www|studio)\./, ""); return h === "accounts.google.com" ? "youtube.com" : h; } catch { return ""; }
+};
+const needsYou = (url) => { try { const u = new URL(url); return /login|signin|challenge|captcha|checkpoint|verify/i.test(u.pathname) || u.hostname === "accounts.google.com"; } catch { return false; } };
+
+let ownedChain = Promise.resolve(); // every read-change-write of "owned" and every tab opening goes one at a time
+function serial(fn) { const r = ownedChain.then(fn); ownedChain = r.catch(() => {}); return r; }
+async function ownedTabs() { return (await chrome.storage.local.get("owned")).owned || {}; }
+function updateOwned(id, change) { // change(entry) edits it; returning null forgets the tab
+  return serial(async () => {
+    const o = await ownedTabs();
+    if (!o[id]) return;
+    if (change(o[id]) === null) delete o[id];
+    await chrome.storage.local.set({ owned: o });
+  });
+}
+
+// The tab for this site in this profile: ours first, then any open one; a new tab only when there is none.
+function openSiteTab(url, { active = false, navigate = false, own = false } = {}) {
+  return serial(async () => {
+    const site = siteOf(url), o = await ownedTabs();
+    const tabs = (await chrome.tabs.query({})).filter((t) => siteOf(t.url || t.pendingUrl) === site);
+    const same = tabs.find((t) => o[t.id]) || tabs[0];
+    let tab = same, mine = same && o[same.id];
+    if (same) {
+      const { job } = await chrome.storage.session.get("job");
+      const patch = { active, ...(navigate && !(job && job.tab === same.id) ? { url } : {}) }; // never pull the posting tab away
+      tab = await chrome.tabs.update(same.id, patch);
+      if (active) chrome.windows.update(same.windowId, { focused: true }).catch(() => {});
+    } else {
+      tab = await chrome.tabs.create({ url, active });
+      if (own) { mine = true; o[tab.id] = { site, at: Date.now() }; }
+    }
+    if (mine) { delete o[tab.id].closeAt; o[tab.id].site = site; } // in use again: no longer due to close
+    await chrome.storage.local.set({ owned: o });
+    return tab;
+  });
+}
+
+// Close an owned tab in a little while, from an alarm so it survives the worker being stopped.
+async function closeLater(id, ms) {
+  await updateOwned(id, (t) => { if (!t.att || Date.now() - t.att > WAITING_MS) t.closeAt = Date.now() + ms; });
+  chrome.alarms.create("close", { when: Date.now() + Math.max(ms, 31000) }); // Chrome doesn't fire alarms sooner than 30s
+}
+
+// Closes the tabs we opened that are due or idle: not the one posting now, not one waiting on you, not one the
+// person moved to another site. Runs from the alarms and each time the worker starts.
+function sweep() {
+  return serial(async () => {
+    const o = await ownedTabs(), now = Date.now();
+    const { job } = await chrome.storage.session.get("job");
+    let later = 0;
+    for (const [id, t] of Object.entries(o)) {
+      const tab = await chrome.tabs.get(Number(id)).catch(() => null);
+      const url = tab && (tab.url || tab.pendingUrl);
+      if (!tab || (url && siteOf(url) !== t.site && !needsYou(url))) { delete o[id]; continue; } // gone, or not ours any more
+      if (job && job.tab === Number(id)) continue;
+      if (t.att && now - t.att < WAITING_MS) continue;
+      if (t.closeAt ? t.closeAt > now : (now - t.at < GRACE_MS || needsYou(url))) { if (t.closeAt) later = Math.max(later, t.closeAt); continue; }
+      await chrome.tabs.remove(tab.id).catch(() => {});
+      delete o[id];
+    }
+    await chrome.storage.local.set({ owned: o });
+    if (later) chrome.alarms.create("close", { when: Math.max(later, now + 31000) });
+  }).catch((e) => log(`sweep: ${e.message}`));
+}
 
 // ---- Accounts: your Vyral pages, and who's signed in on each site in this Chrome (sites/whoami.js reads it off the page) ----
 const SITES = ["tiktok", "instagram", "youtube"];
@@ -257,11 +334,7 @@ async function openAccounts() {
   const mine = (a) => { const s = got.status[a.platform]; return s && s.signedIn && [norm(a.handle), norm(a.display_name)].includes(norm(s.handle || s.name)); };
   const ticked = got.accounts.filter((a) => got.openOnStart[a.id] !== false);
   const pages = [...new Set((ticked.some(mine) ? ticked.filter(mine) : ticked).map((a) => a.upload_page))];
-  const open = (await chrome.tabs.query({ url: SITE_TABS })).map((t) => { try { return new URL(t.url).hostname; } catch { return ""; } });
-  const site = (h) => h.replace(/^(www|studio)\./, ""); // youtube.com and studio.youtube.com are one site
-  for (const url of pages) { // Vyral opens these at startup too: a site already open isn't opened again
-    if (!open.some((h) => site(h) === site(new URL(url).hostname))) await chrome.tabs.create({ url, active: false });
-  }
+  for (const url of pages) await openSiteTab(url, { active: false, navigate: false, own: true }); // a site already open isn't opened again
 }
 
 chrome.storage.onChanged.addListener((c, area) => {
@@ -274,9 +347,11 @@ async function schedule() {
   chrome.alarms.create("tick", { periodInMinutes: Math.max(1, Number(cfg.every) || 5) });
 }
 chrome.runtime.onInstalled.addListener(schedule);
+chrome.runtime.onStartup.addListener(async () => { await chrome.storage.local.remove("owned"); }); // Chrome restarted: those tab ids are gone
 chrome.runtime.onStartup.addListener(schedule);
 chrome.runtime.onStartup.addListener(heartbeat);
 chrome.runtime.onStartup.addListener(async () => { if ((await settings()).enabled) openAccounts(); });
+sweep(); // each time the worker starts (also after a reload): close tabs an earlier run left behind
 waitLoop(); // each time the worker starts
 chrome.storage.onChanged.addListener((c) => { if (c.every) schedule(); });
-chrome.alarms.onAlarm.addListener((a) => { if (a.name === "tick") tick(); });
+chrome.alarms.onAlarm.addListener((a) => { if (a.name === "tick") tick(); else if (a.name === "close") sweep(); });

@@ -179,11 +179,12 @@ function CampaignModal({ campaign, open, onClose, onSaved }: { campaign: Campaig
   const pages = useQuery({ queryKey: ["destinations"], queryFn: api.destinations, enabled: open });
   const [f, setF] = useState<Form>(blank);
   const [post, setPost] = useState("");
+  const [other, setOther] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [seen, setSeen] = useState<CampaignT | null | undefined>(undefined);
   const fail = (e: unknown) => toast("err", e instanceof Error ? e.message : String(e));
   // Start from the campaign being edited (or empty) each time the box opens.
-  if (open && seen !== campaign) { setSeen(campaign); setF(campaign ? fromCampaign(campaign) : blank); setPost(""); }
+  if (open && seen !== campaign) { setSeen(campaign); setF(campaign ? fromCampaign(campaign) : blank); setPost(""); setOther([]); }
   if (!open && seen !== undefined) setSeen(undefined);
   const text = (key: keyof Form, label: string, props: React.InputHTMLAttributes<HTMLInputElement> = {}) => (
     <div className="field"><label htmlFor={`cp-${key}`}>{label}</label>
@@ -198,13 +199,14 @@ function CampaignModal({ campaign, open, onClose, onSaved }: { campaign: Campaig
       const p = await api.parseCampaign(post);
       setF({ ...f, name: p.name || f.name, pool: p.pool || f.pool, creator_id: p.creator_id ? String(p.creator_id) : f.creator_id,
         platforms: p.platforms?.length ? p.platforms : f.platforms, min_views: p.min_views ? String(p.min_views) : f.min_views, audience: p.audience || f.audience,
-        footage_from: p.footage_from || f.footage_from, hashtags: p.required_hashtags?.length ? p.required_hashtags.join(", ") : f.hashtags,
+        footage_from: p.footage_from || f.footage_from, ends_at: p.ends_at || f.ends_at, hashtags: p.required_hashtags?.length ? p.required_hashtags.join(", ") : f.hashtags,
         mention: p.must_mention?.length ? p.must_mention.join(", ") : f.mention, submit: p.submit_within_minutes ? String(p.submit_within_minutes) : f.submit,
         join_url: p.join_url || f.join_url, discord_url: p.discord_url || f.discord_url, guidelines_url: p.guidelines_url || f.guidelines_url, rules: p.rules || f.rules,
         keywords: p.keywords?.length ? p.keywords.join(", ") : f.keywords, overlay: p.clip_rules?.overlay_mentions.length ? p.clip_rules.overlay_mentions.join(", ") : f.overlay,
         clip_rules: p.clip_rules ?? f.clip_rules });
+      setOther(p.other_rules ?? []);
       toast(p.creator && !p.creator_id ? "info" : "ok", p.creator && !p.creator_id
-        ? `${p.creator} isn't one of your streamers yet. Pick one below.` : "Filled in. Check each field, then add a short tag.");
+        ? `${p.creator} isn't one of your streamers yet. Pick one below.` : "Filled in. Check what it found and change anything. Every field is optional.");
     } catch (e) { fail(e); } finally { setBusy(false); }
   };
 
@@ -227,21 +229,23 @@ function CampaignModal({ campaign, open, onClose, onSaved }: { campaign: Campaig
   return (
     <Modal open={open} onClose={onClose} wide title={campaign ? "Edit campaign" : "Add campaign"} footer={<>
       <button className="btn ghost" onClick={onClose}>Cancel</button>
-      <button className="btn primary" onClick={save} disabled={busy || !f.name.trim() || !/^[a-z0-9-]{2,40}$/.test(f.tag)}>{busy && <span className="spinner" />}Save</button>
+      <button className="btn primary" onClick={save} disabled={busy || (f.tag !== "" && !/^[a-z0-9-]{2,40}$/.test(f.tag))}>{busy && <span className="spinner" />}Save</button>
     </>}>
       <div className="stack">
         {!campaign && (
           <div className="field"><label htmlFor="cp-post">Paste the campaign post</label>
-            <textarea id="cp-post" className="textarea" rows={8} value={post} onChange={(e) => setPost(e.target.value)} placeholder="Paste the whole post, with its rules and links" />
-            <div><button className="btn" onClick={fill} disabled={busy || !post.trim()}><Wand2 size={14} />Fill in from text</button></div></div>
+            <textarea id="cp-post" className="textarea" rows={14} value={post} onChange={(e) => setPost(e.target.value)} placeholder="Paste the whole post, with its rules and links" />
+            <div><button className="btn" onClick={fill} disabled={busy || !post.trim()}><Wand2 size={14} />Fill in from text</button></div>
+            {other.length > 0 && (<details open><summary className="small">Other rules kept as notes ({other.length})</summary>
+              <ul className="small muted" style={{ margin: "6px 0 0", paddingLeft: 18 }}>{other.map((o) => <li key={o}>{o}</li>)}</ul></details>)}</div>
         )}
-        {text("name", "Name")}
+        {text("name", "Name", { placeholder: "Optional: taken from the pasted post" })}
         <div className="row wrap" style={{ alignItems: "flex-start" }}>
           <div style={{ flex: 1, minWidth: 200 }}>{text("tag", "Tag", { maxLength: 40, placeholder: "lacy-gta" })}
-            <span className="small faint">Letters, numbers and dashes. You search and tag by it.</span></div>
+            <span className="small faint">Optional. Letters, numbers and dashes. Left empty, it is made from the name.</span></div>
           <div className="field" style={{ flex: 1, minWidth: 200 }}><label htmlFor="cp-creator">Streamer</label>
             <select id="cp-creator" className="select" value={f.creator_id} onChange={(e) => setF({ ...f, creator_id: e.target.value })}>
-              <option value="">Pick a streamer</option>{(creators.data ?? []).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></div>
+              <option value="">No streamer</option>{(creators.data ?? []).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></div>
         </div>
         <div className="field"><span className="label-text">Platforms</span>
           <div className="row wrap">{PLATFORMS.map((p) => (
@@ -272,7 +276,7 @@ function CampaignModal({ campaign, open, onClose, onSaved }: { campaign: Campaig
             {(pages.data ?? []).map((d) => (
             <label key={d.id} className="row small"><input type="checkbox" checked={f.destination_ids.includes(d.id)}
               onChange={() => setF({ ...f, destination_ids: toggle(f.destination_ids, d.id) })} />{d.display_name}</label>))}</div></div>
-        <div className="field"><label htmlFor="cp-rules">Rules</label>
+        <div className="field"><label htmlFor="cp-rules">Rules (the whole post is kept here)</label>
           <textarea id="cp-rules" className="textarea" rows={5} value={f.rules} onChange={(e) => setF({ ...f, rules: e.target.value })} /></div>
         {campaign && <label className="row small"><input type="checkbox" checked={f.status === "ended"} onChange={(e) => setF({ ...f, status: e.target.checked ? "ended" : "live" })} />This campaign has ended</label>}
       </div>

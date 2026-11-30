@@ -23,7 +23,7 @@ def folder(f: Folder | None) -> dict[str, Any] | None:
     return {"id": f.id, "name": f.name} if f else None
 
 
-def source(s: SourceAccount, page_count: int = 0, creators_by_id: dict | None = None) -> dict[str, Any]:
+def source(s: SourceAccount, pages: list | None = None, creators_by_id: dict | None = None) -> dict[str, Any]:
     from .routing import source_creator_ids
 
     ids = source_creator_ids(s)
@@ -36,7 +36,8 @@ def source(s: SourceAccount, page_count: int = 0, creators_by_id: dict | None = 
         "creator": creator(s.creator), "folder": folder(s.folder),
         "last_synced_at": _dt(s.last_synced_at), "next_check_at": _dt(s.next_check_at), "last_error": s.last_error,
         "watching_supported": s.platform in MONITORABLE, "baseline_done": s.baseline_done,
-        "created_at": _dt(s.created_at), "page_count": page_count,
+        "created_at": _dt(s.created_at), "page_count": len(pages or []),
+        "pages": [{"id": d.id, "platform": d.platform, "handle": d.handle, "display_name": d.display_name} for d in pages or []],
         # Filled in by the accounts list endpoint; None means not counted, not zero.
         "videos_discovered": None, "videos_analyzed": None,
     }

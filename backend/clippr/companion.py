@@ -330,8 +330,11 @@ def open_sites(s: Session) -> list[str]:
     cfg = load_settings(s).posting
     if not cfg.open_sites_on_start:
         return []
-    if cfg.chrome_profiles:  # each ticked profile opens; its extension opens the pages it's signed into
+    if _live():  # an extension is already connected: Chrome is running and each one opens its own pages (one tab per site)
         global _ask_open
+        _ask_open = datetime.now(timezone.utc)
+        return []
+    if cfg.chrome_profiles:  # each ticked profile opens; its extension opens the pages it's signed into
         _ask_open = datetime.now(timezone.utc)
         for d in cfg.chrome_profiles:
             try:
