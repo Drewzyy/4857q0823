@@ -175,3 +175,10 @@ def test_json_approve_and_reject_return_the_new_count(env):
     r = mc.post(f"/m/{key}/reject/{second}", data={"note": "boring"}, headers=J)
     assert r.json()["total"] == 1
     assert mc.get(f"/m/{key}/list", headers=H).json()["total"] == 1
+
+
+def test_the_feed_page_is_one_shell_with_the_rail_and_no_videos_in_it(env):
+    ctx, c, cid, mc, key = _setup(env)
+    page = mc.get(f"/m/{key}", headers=H).text
+    assert "id=feed" in page and "id=bheart" in page and "viewport-fit=cover" in page and "<video" not in page.split("<script>")[0]  # videos are made by the page, one at a time
+    assert "—" not in page
