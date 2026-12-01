@@ -428,32 +428,85 @@ def handle(ctx, msg: dict) -> dict | None:
 
 # ---- the phone review page (/m/<key>): the same queue as the app's Ready page, reviewed from your phone ----
 
-def phone_queue(ctx) -> list[dict]:
-    """Videos waiting for your review (held-back and quarantined clips are never in it), best grade first, then newest."""
+PHONE_PAGE = 20  # clips per /list request
+
+
+def _waiting(s, *where) -> dict[int, list[ClipOutput]]:
+    """The app's 'Waiting for review': page videos that are ready, pending, rendered, with a file and not failing the quality
+    check, by clip. No cap. Quarantined clips are not waiting (the app hides their review bar), see _phone_clips."""
+    res: dict[int, list[ClipOutput]] = {}
+    q = select(ClipOutput).where(ClipOutput.status == "ready", ClipOutput.review == "pending", ClipOutput.render_state == "ready", *where)
+    for o in s.scalars(q.order_by(ClipOutput.id)).unique():
+        if o.file_path and Path(o.file_path).exists() and (o.quality or {}).get("status") != "fail":
+            res.setdefault(o.clip_id, []).append(o)
+    return res
+
+
+def _phone_clips(s) -> list[tuple[Clip, list[ClipOutput]]]:
+    by = _waiting(s)
+    clips = [c for c in s.scalars(select(Clip).where(Clip.id.in_(list(by)))).unique() if (c.safety or {}).get("status") != "fail"]
+    clips.sort(key=lambda c: c.created_at.isoformat() if c.created_at else "", reverse=True)
+    clips.sort(key=lambda c: (c.grade or {}).get("score") or 0, reverse=True)  # best grade first, then newest
+    return [(c, by[c.id]) for c in clips]
+
+
+def _card(c: Clip, outs: list[ClipOutput], min_virality: int) -> dict:
+    e = c.edit or {}
+    first = outs[0]
+    why = posting.held_back(c, min_virality)
+    p = Path(first.file_path)
+    return {"oid": first.id, "clip_id": c.id, "title": c.title or "", "caption": first.description or "", "score": (c.grade or {}).get("score"),
+            "tier": (c.grade or {}).get("tier"), "length": float(e.get("end", 0)) - float(e.get("start", 0)), "v": int(p.stat().st_mtime),
+            "held_back": why, "can_approve": not why or posting.held_back(c, min_virality, you=True) is None,  # posting.approve's own rule
+            "pages": [{"oid": o.id, "page": (o.destination.display_name or o.destination.handle) if o.destination else o.platform,
+                       "platform": o.platform, "caption": o.description or ""} for o in outs]}
+
+
+def phone_counts(ctx) -> dict:
     with ctx.db.session() as s:
-        items = []
-        for c in _clips(s, lambda o: o.status == "ready" and o.review == "pending" and o.render_state == "ready"):
-            e = s.get(Clip, c["clip_id"]).edit or {}
-            for o in c["outputs"]:
-                if not o["file_exists"]:
-                    continue
-                d = o["destination"] or {}
-                items.append({"oid": o["output_id"], "page": d.get("name") or d.get("handle") or o["platform"], "platform": o["platform"],
-                              "title": c["title"] or "", "caption": o["caption"] or "", "score": c["virality_score"], "tier": c["virality_tier"],
-                              "file": o["file_path"], "clip_id": c["clip_id"], "length": float(e.get("end", 0)) - float(e.get("start", 0)),
-                              "created": c["created_at"] or ""})
-        items.sort(key=lambda i: i["created"], reverse=True)
-        items.sort(key=lambda i: i["score"] or 0, reverse=True)
-        return items
+        got = _phone_clips(s)
+    return {"total": len(got), "pages": sum(len(o) for _, o in got)}
 
 
-def phone_clips(ctx) -> list[dict]:
-    """The queue one card per clip (a clip going to three pages is one video to watch), its pages listed in it."""
-    out: dict[int, dict] = {}
-    for i in phone_queue(ctx):
-        c = out.setdefault(i["clip_id"], {**i, "pages": []})
-        c["pages"].append({"oid": i["oid"], "page": i["page"], "platform": i["platform"], "caption": i["caption"]})
-    return list(out.values())
+def phone_clips(ctx, offset: int = 0, limit: int | None = None) -> dict:
+    """One card per clip (a clip going to three pages is one video to watch), a page of them, with the totals."""
+    with ctx.db.session() as s:
+        got = _phone_clips(s)
+        cfg = load_settings(s).posting.min_virality
+        return {"total": len(got), "pages": sum(len(o) for _, o in got),
+                "clips": [_card(c, o, cfg) for c, o in got[offset:offset + (limit or PHONE_PAGE)]]}
+
+
+def phone_clip_of(ctx, oid: int) -> dict | None:
+    """The card of the clip this page video is waiting in, or None when it isn't waiting (looks up one clip, not the queue)."""
+    with ctx.db.session() as s:
+        o = s.get(ClipOutput, oid)
+        c = s.get(Clip, o.clip_id) if o else None
+        outs = _waiting(s, ClipOutput.clip_id == c.id).get(c.id, []) if c and (c.safety or {}).get("status") != "fail" else []
+        return _card(c, outs, load_settings(s).posting.min_virality) if any(x.id == oid for x in outs) else None
+
+
+def phone_file(ctx, oid: int, thumb: bool = False) -> Path | None:
+    """The video (or its small poster) of a page video waiting for review, else None. One lookup by id, no queue."""
+    with ctx.db.session() as s:
+        o = s.get(ClipOutput, oid)
+        c = s.get(Clip, o.clip_id) if o else None
+        if not c or (c.safety or {}).get("status") == "fail" or not _waiting(s, ClipOutput.id == oid):
+            return None
+        video = Path(o.file_path)
+    if not thumb:
+        return video
+    cover = video.with_suffix(".jpg")  # the cover picked in the editor, if any
+    if cover.exists():
+        return cover
+    small = video.with_suffix(".phone.jpg")
+    if not small.exists() or small.stat().st_mtime < video.stat().st_mtime:  # made once, again after a re-render
+        from .media.ffmpeg import run
+        try:
+            run(["-ss", "0.3", "-i", str(video), "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=360:-2", "-q:v", "5", str(small)], timeout=30)
+        except Exception:
+            return None
+    return small if small.exists() else None
 
 
 def phone_trim(ctx, oid: int, cut_start: float, cut_end: float) -> None:
@@ -475,15 +528,47 @@ def phone_trim(ctx, oid: int, cut_start: float, cut_end: float) -> None:
             raise ToolError(getattr(err, "message", str(err)))
 
 
-PHONE_JS = """
-document.querySelectorAll('.card').forEach(function(card){
-  var v=card.querySelector('video'),f=card.querySelector('.approve'),b=f.querySelector('button'),h=f.querySelector('.hint');
-  function seen(){f.watched.value='1';b.disabled=false;h.textContent='Watched';}
-  v.addEventListener('ended',seen);
-  v.addEventListener('timeupdate',function(){if(v.duration&&v.currentTime/v.duration>0.8)seen();});
-  card.querySelectorAll('input[type=range]').forEach(function(r){var o=card.querySelector('[data-for='+r.name+']');
-    r.addEventListener('input',function(){o.textContent=(+r.value).toFixed(1)+' s';});});
-});
+PHONE_JS = r"""
+var B='/m/'+encodeURIComponent(KEY),$=function(i){return document.getElementById(i)},items=[],i=0,total=0,pages=0,loading=false,watched={},sx=0,sy=0,bottom=false;
+var v=$('v'),nx=$('nx');
+function txt(t,s){var e=document.createElement(t);e.textContent=s;return e}
+function say(m,bad){var e=$('msg');e.textContent=m||'';e.style.display=m?'block':'none';e.className='msg'+(bad?' bad':'')}
+function count(){var n=total;$('count').textContent=items.length?(i+1)+' of '+n:'0 of 0';
+  $('sub').textContent=n+' clip'+(n==1?'':'s')+(pages!=n?' ('+pages+' page videos)':'')+' waiting for review'}
+function more(){if(loading||items.length>=total&&total)return Promise.resolve();loading=true;
+  return fetch(B+'/list?offset='+items.length+'&limit=20',{headers:{Accept:'application/json'}}).then(function(r){return r.json()}).then(function(d){
+    total=d.total;pages=d.pages;d.clips.forEach(function(c){if(!items.some(function(x){return x.clip_id==c.clip_id}))items.push(c)});}).catch(function(){say('Can’t reach Vyral',1)}).then(function(){loading=false;count()})}
+function show(){var c=items[i];$('empty').style.display=c?'none':'block';$('card').style.display=c?'flex':'none';count();if(!c){v.removeAttribute('src');v.load();return}
+  say('');v.preload='auto';v.poster=B+'/thumb/'+c.oid+'?v='+c.v;v.src=B+'/video/'+c.oid+'?v='+c.v;v.load();
+  var n=items[i+1];if(n)nx.src=B+'/video/'+n.oid+'?v='+n.v;else nx.removeAttribute('src');  // the next one: metadata only
+  $('title').textContent=c.title||'Clip';var g=$('grade');g.textContent=c.score!=null?c.tier+' '+c.score:'';
+  var h=$('held');h.textContent=c.held_back?'Held back: '+c.held_back+(c.can_approve?'. You can still approve it.':'. It can’t be approved.'):'';h.style.display=c.held_back?'block':'none';
+  var p=$('pgs');p.textContent='';c.pages.forEach(function(x){var l=document.createElement('label');l.className='row';var k=document.createElement('input');k.type='checkbox';k.checked=true;k.value=x.oid;l.appendChild(k);
+    l.appendChild(document.createTextNode(' '+x.page+' '));l.appendChild(txt('span',x.platform)).className='muted';p.appendChild(l)});
+  $('cap').value=c.caption;var cut=Math.max(0,Math.round((c.length-1)*10)/10);['cut_start','cut_end'].forEach(function(n){var r=$(n);r.max=cut;r.value=0;$('o_'+n).textContent='0.0 s'});
+  $('trimbox').open=false;$('note').value='';sync();if(i>=items.length-4)more()}
+function sync(){var c=items[i];var ok=c&&watched[c.oid]&&c.can_approve;$('go').disabled=!ok;
+  $('hint').textContent=!c?'':!c.can_approve?'':watched[c.oid]?'Watched':'Watch it first (to the end, or most of it)'}
+function seen(){var c=items[i];if(c&&!watched[c.oid]){watched[c.oid]=1;sync()}}
+v.addEventListener('ended',seen);v.addEventListener('timeupdate',function(){if(v.duration&&v.currentTime/v.duration>0.8)seen()});
+function go(d){var n=i+d;if(n<0)return;if(n>=items.length){more().then(function(){if(n<items.length){i=n;show()}});return}i=n;show()}
+function post(path,data){var b=new URLSearchParams(data);return fetch(B+path,{method:'POST',body:b,headers:{Accept:'application/json','Content-Type':'application/x-www-form-urlencoded'}}).then(function(r){return r.json()})}
+function done(r){say(r.msg,!r.ok);if(r.total!=null){total=r.total;pages=r.pages}
+  if(r.ok){items.splice(i,1);if(i>=items.length)i=Math.max(0,items.length-1);if(!items.length&&total)more().then(show);else show()}else count()}
+function act(path,data){var c=items[i];if(!c)return;['go','no','tr'].forEach(function(b){$(b).disabled=true});
+  post(path+c.oid,data).then(done,function(){say('Can’t reach Vyral',1)}).then(function(){$('no').disabled=false;$('tr').disabled=false;sync()})}
+$('go').onclick=function(){var c=items[i],ps=[].slice.call($('pgs').querySelectorAll('input:checked')).map(function(x){return x.value});
+  act('/approve/',{watched:watched[c.oid]?'1':'0',pages:ps.join(','),caption:$('cap').value,original:c.caption})};
+$('no').onclick=function(){act('/reject/',{note:$('note').value})};
+$('tr').onclick=function(){act('/trim/',{cut_start:$('cut_start').value,cut_end:$('cut_end').value})};
+['cut_start','cut_end'].forEach(function(n){$(n).oninput=function(){$('o_'+n).textContent=(+this.value).toFixed(1)+' s'}});
+$('prev').onclick=function(){go(-1)};$('next').onclick=function(){go(1)};
+var w=$('wrap');w.addEventListener('touchstart',function(e){var t=e.touches[0],r=v.getBoundingClientRect();sx=t.clientX;sy=t.clientY;bottom=t.clientY>r.bottom-56});
+w.addEventListener('touchend',function(e){var t=e.changedTouches[0],dx=t.clientX-sx,dy=t.clientY-sy;if(!bottom&&Math.abs(dx)>60&&Math.abs(dx)>2*Math.abs(dy))go(dx<0?1:-1)});
+document.addEventListener('keydown',function(e){if(/INPUT|TEXTAREA/.test(e.target.tagName))return;if(e.key=='ArrowRight')go(1);if(e.key=='ArrowLeft')go(-1)});
+setInterval(function(){fetch(B+'/list?offset=0&limit=1',{headers:{Accept:'application/json'}}).then(function(r){return r.json()}).then(function(d){total=d.total;pages=d.pages;
+  if(items.length<total&&i>=items.length-4)more();count()}).catch(function(){})},30000);
+more().then(show);
 """
 
 
@@ -615,7 +700,9 @@ def create_app(ctx) -> FastAPI:
             "margin:14px 0}.row{display:flex;gap:8px;align-items:center}.logo{width:32px;height:32px;border-radius:50%;background:#8b5cf6;"
             "display:grid;place-items:center;font-weight:700}.grade{margin-left:auto;background:#3fb67a;color:#000;border-radius:8px;"
             "padding:2px 8px;font-weight:700}.msg{background:#2a2a35;padding:10px;border-radius:10px}label{display:block;margin-top:10px}"
-            "input[type=range]{width:100%}summary{margin-top:12px;color:#bbb}a{color:#8b5cf6}</style></head>"
+            "input[type=range]{width:100%}summary{margin-top:12px;color:#bbb}a{color:#8b5cf6}"
+            "#top{display:flex;justify-content:space-between;align-items:baseline;gap:8px}#top b{font-size:20px}#wrap video{max-height:68dvh;min-height:40dvh;object-fit:contain}"
+            ".row button{flex:1;margin-top:0}.msg.bad{background:#5a2330}#card{padding-bottom:40px}</style></head>"
             f"<body>{body}</body></html>", headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
     def host_ok(request: Request) -> bool:
@@ -696,50 +783,63 @@ def create_app(ctx) -> FastAPI:
         return {k: ",".join(v) if k == "pages" else v[0]  # the ticked pages: all of them
                 for k, v in parse_qs((await request.body()).decode("utf-8", "replace"), keep_blank_values=True).items()}
 
-    def back(key: str, msg: str) -> Response:
+    async def reply(request: Request, key: str, msg: str, ok: bool = True) -> Response:
+        """The page's own fetch gets JSON (the message and the new count); a plain form post is sent back to the page."""
+        if "application/json" in request.headers.get("accept", ""):
+            return JSONResponse({"ok": ok, "msg": msg, **await run_in_threadpool(phone_counts, ctx)}, status_code=200 if ok else 400,
+                                headers={"Cache-Control": "no-store"})
         return Response(status_code=303, headers={"Location": f"/m/{quote(key)}?msg={quote(msg)}", "Cache-Control": "no-store"})
 
     @app.get("/m/{key}")
     async def phone_review(key: str, request: Request):
         if (bad := phone_gate(request, key)):
             return bad
-        items = await run_in_threadpool(phone_clips, ctx)
-        e, k = html.escape, html.escape(quote(key))
         msg = request.query_params.get("msg")
-        cards = []
-        for i in items:
-            oid, cut = i["oid"], max(0.0, round(i["length"] - 1, 1))
-            grade = f"<span class=grade>{e(str(i['tier']))} {e(str(i['score']))}</span>" if i["score"] is not None else ""
-            pages = "".join(f"<label class=row><input type=checkbox name=pages value={p['oid']} checked> {e(p['page'])} <span class=muted>{e(p['platform'])}</span></label>"
-                            for p in i["pages"])
-            cards.append(
-                f"<div class=card><div class=row><b>{e(i['title'] or 'Clip')}</b>{grade}</div>"
-                f"<video src='/m/{k}/video/{oid}' controls playsinline preload=metadata></video>"
-                f"<form class=approve method=post action='/m/{k}/approve/{oid}'><p class=muted>Post to</p>{pages}<p class=muted>Caption (leave it to keep each page's own)</p>"
-                f"<textarea name=caption rows=4 maxlength=2200>{e(i['caption'])}</textarea><input type=hidden name=original value='{e(i['caption'])}'>"
-                "<input type=hidden name=watched value=0>"
-                "<button type=submit class=go disabled>Approve and post now</button><p class='muted hint'>Watch it first (to the end, or most of it)</p></form>"
-                f"<form method=post action='/m/{k}/reject/{oid}'><textarea name=note rows=2 maxlength=500 placeholder='Why not? (teaches the screener)'></textarea>"
-                "<button type=submit class=no>Reject</button></form>"
-                f"<details><summary>Trim</summary><form method=post action='/m/{k}/trim/{oid}'>"
-                f"<label>Cut from the start <span data-for=cut_start>0.0 s</span><input type=range name=cut_start min=0 max={cut} step=0.1 value=0></label>"
-                f"<label>Cut from the end <span data-for=cut_end>0.0 s</span><input type=range name=cut_end min=0 max={cut} step=0.1 value=0></label>"
-                "<button type=submit class=alt>Trim and re-render</button><p class=muted>It comes back here when the new version is ready.</p></form></details></div>")
-        body = (f"<h2>Review ({len(items)})</h2>" + (f"<p class=msg>{e(msg)}</p>" if msg else "")
-                + ("".join(cards) or "<p class=muted>Nothing waiting for review.</p>")
-                + f"<p><a href='/m/{k}'>Refresh</a></p><script>{PHONE_JS}</script>")
+        body = (
+            "<div id=top><b id=count></b><span id=sub class=muted></span></div>"
+            + (f"<p class=msg>{html.escape(msg)}</p>" if msg else "") + "<p id=msg class=msg style='display:none'></p>"
+            "<p id=empty class=muted style='display:none'>Nothing waiting for review.</p>"
+            "<div id=card style='display:none;flex-direction:column'><div id=wrap><video id=v controls playsinline preload=auto></video></div>"
+            "<video id=nx preload=metadata muted playsinline hidden></video>"
+            "<div class=row><b id=title></b><span id=grade class=grade></span></div><p id=held class=msg style='display:none'></p>"
+            "<div class=row><button id=prev class=alt>Previous</button><button id=next class=alt>Next</button></div>"
+            "<p class=muted>Post to</p><div id=pgs></div><p class=muted>Caption (leave it to keep each page's own)</p>"
+            "<textarea id=cap rows=4 maxlength=2200></textarea>"
+            "<button id=go disabled>Approve and post now</button><p id=hint class=muted></p>"
+            "<textarea id=note rows=2 maxlength=500 placeholder='Why not? (teaches the screener)'></textarea><button id=no class=no>Reject</button>"
+            "<details id=trimbox><summary>Trim</summary>"
+            "<label>Cut from the start <span id=o_cut_start>0.0 s</span><input type=range id=cut_start min=0 max=0 step=0.1 value=0></label>"
+            "<label>Cut from the end <span id=o_cut_end>0.0 s</span><input type=range id=cut_end min=0 max=0 step=0.1 value=0></label>"
+            "<button id=tr class=alt>Trim and re-render</button><p class=muted>It comes back here when the new version is ready.</p></details></div>"
+            f"<script>var KEY={json.dumps(key)};{PHONE_JS}</script>")
         return phone_page("Vyral review", body)
+
+    @app.get("/m/{key}/list")
+    async def phone_list(key: str, request: Request, offset: int = 0, limit: int | None = None):
+        if (bad := phone_gate(request, key)):
+            return bad
+        return JSONResponse(await run_in_threadpool(phone_clips, ctx, max(offset, 0), min(max(limit or PHONE_PAGE, 1), 50)), headers={"Cache-Control": "no-store"})
 
     @app.get("/m/{key}/video/{oid}")
     async def phone_video(key: str, oid: int, request: Request):
         if (bad := phone_gate(request, key)):
             return bad
-        item = next((i for i in await run_in_threadpool(phone_queue, ctx) if i["oid"] == oid), None)
-        if not item:
+        p = await run_in_threadpool(phone_file, ctx, oid)
+        if not p:
             return Response(status_code=404)
         played.add(oid)
+        from fastapi.responses import FileResponse  # ?v=<file time> in the address: a re-render is a new address, so this can be cached
+        return FileResponse(p, media_type="video/mp4", headers={"Cache-Control": "private, max-age=3600"})  # answers Range requests (206)
+
+    @app.get("/m/{key}/thumb/{oid}")
+    async def phone_thumb(key: str, oid: int, request: Request):
+        if (bad := phone_gate(request, key)):
+            return bad
+        p = await run_in_threadpool(phone_file, ctx, oid, True)
+        if not p:
+            return Response(status_code=404)
         from fastapi.responses import FileResponse
-        return FileResponse(item["file"], media_type="video/mp4", headers={"Cache-Control": "no-store"})  # answers Range requests (206)
+        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
     @app.post("/m/{key}/approve/{oid}")
     async def phone_approve(key: str, oid: int, request: Request):
@@ -747,12 +847,12 @@ def create_app(ctx) -> FastAPI:
             return bad
         f = await form(request)
         if f.get("watched") != "1" or oid not in played:
-            return back(key, "Watch the video before approving")
-        clip = next((c for c in await run_in_threadpool(phone_clips, ctx) if oid in [p["oid"] for p in c["pages"]]), None)
+            return await reply(request, key, "Watch the video before approving", False)
+        clip = await run_in_threadpool(phone_clip_of, ctx, oid)
         chosen = {int(x) for x in f["pages"].split(",") if x.isdigit()} if "pages" in f else None  # none sent: every page
         oids = [p["oid"] for p in clip["pages"] if chosen is None or p["oid"] in chosen] if clip else []
         if not oids:
-            return back(key, "Pick at least one page")
+            return await reply(request, key, "Pick at least one page", False)
         edited = f.get("caption") if f.get("caption") != f.get("original") else None
         def go():
             names = []
@@ -764,15 +864,15 @@ def create_app(ctx) -> FastAPI:
         try:
             pages = await run_in_threadpool(go)
         except posting.PostingError as err:
-            return back(key, str(err))
-        return back(key, f"Posting now to {', '.join(pages)}")
+            return await reply(request, key, str(err), False)
+        return await reply(request, key, f"Posting now to {', '.join(pages)}")
 
     @app.post("/m/{key}/reject/{oid}")
     async def phone_reject(key: str, oid: int, request: Request):
         if (bad := phone_gate(request, key)):
             return bad
         note = (await form(request)).get("note", "").strip() or "Rejected"
-        clip = next((c for c in await run_in_threadpool(phone_clips, ctx) if oid in [p["oid"] for p in c["pages"]]), None)
+        clip = await run_in_threadpool(phone_clip_of, ctx, oid)
         def no():
             with ctx.db.session() as s:
                 for i, p in enumerate(clip["pages"] if clip else [{"oid": oid}]):
@@ -780,8 +880,8 @@ def create_app(ctx) -> FastAPI:
         try:
             await run_in_threadpool(no)
         except posting.PostingError as err:
-            return back(key, str(err))
-        return back(key, "Rejected. Vyral learns from your note.")
+            return await reply(request, key, str(err), False)
+        return await reply(request, key, "Rejected. Vyral learns from your note.")
 
     @app.post("/m/{key}/trim/{oid}")
     async def phone_trim_route(key: str, oid: int, request: Request):
@@ -791,9 +891,9 @@ def create_app(ctx) -> FastAPI:
         try:
             await run_in_threadpool(phone_trim, ctx, oid, float(f.get("cut_start") or 0), float(f.get("cut_end") or 0))
         except (ToolError, ValueError) as err:
-            return back(key, str(err))
+            return await reply(request, key, str(err), False)
         played.discard(oid)
-        return back(key, "Trimmed: re-rendering")
+        return await reply(request, key, "Trimmed: re-rendering")
 
     return app
 

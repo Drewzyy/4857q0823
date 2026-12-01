@@ -18,8 +18,8 @@ def _setup(env):
 
 
 def _oids(mc, key):
-    page = mc.get(f"/m/{key}", headers=H).text
-    return [int(x.split("'")[0]) for x in page.split(f"/m/{key}/video/")[1:]]
+    """The first page video of every waiting clip, from the JSON list the page fetches."""
+    return [c["oid"] for c in mc.get(f"/m/{key}/list?limit=50", headers=H).json()["clips"]]
 
 
 def test_key_host_watched_rules_and_range(env, monkeypatch):
@@ -40,7 +40,8 @@ def test_key_host_watched_rules_and_range(env, monkeypatch):
     # Approve needs the video watched: the page's flag and the stream served to it.
     r = mc.post(f"/m/{key}/approve/{oid}", data={"watched": "1", "caption": "x"}, headers=H, follow_redirects=False)
     assert r.status_code == 303 and "Watch" in r.headers["location"]
-    path = Path(next(i for i in mcp.phone_queue(ctx) if i["oid"] == oid)["file"])
+    with ctx.db.session() as s:
+        path = Path(s.get(ClipOutput, oid).file_path)
     r = mc.get(f"/m/{key}/video/{oid}", headers={**H, "Range": "bytes=10-109"})
     assert r.status_code == 206 and r.content == path.read_bytes()[10:110]
     r = mc.post(f"/m/{key}/approve/{oid}", data={"watched": "0"}, headers=H, follow_redirects=False)
@@ -97,7 +98,7 @@ def test_discord_ping_links_the_phone_page_only_on_tailscale(env):
 
 def test_a_clip_for_two_pages_is_one_card_and_approving_posts_the_ticked_pages(env):
     ctx, c, cid, mc, key = _setup(env)  # this clip goes to a TikTok page and a YouTube page
-    cards = mcp.phone_clips(ctx)
+    cards = mcp.phone_clips(ctx)["clips"]
     assert len(cards) == 1 and len(cards[0]["pages"]) == 2 and len(_oids(mc, key)) == 1  # one video to watch, not two
     first, second = (p["oid"] for p in cards[0]["pages"])
     mc.get(f"/m/{key}/video/{first}", headers=H)
@@ -106,3 +107,71 @@ def test_a_clip_for_two_pages_is_one_card_and_approving_posts_the_ticked_pages(e
     assert "Posting%20now" in r.headers["location"]
     with ctx.db.session() as s:
         assert s.get(ClipOutput, second).review == "approved" and s.get(ClipOutput, first).review == "pending"  # only the ticked one
+
+
+def _more_clips(ctx, cid, n):
+    """n more ready clips (copies of the first, each with its own video file and page videos)."""
+    import shutil
+    with ctx.db.session() as s:
+        src = s.get(Clip, cid)
+        for k in range(n):
+            c = Clip(**{col.name: getattr(src, col.name) for col in Clip.__table__.columns if col.name not in ("id", "created_at")})
+            s.add(c)
+            s.flush()
+            for o in s.query(ClipOutput).filter(ClipOutput.clip_id == cid).all():
+                new = Path(o.file_path).with_name(f"copy{k}-{o.id}.mp4")
+                shutil.copyfile(o.file_path, new)
+                s.add(ClipOutput(**{col.name: getattr(o, col.name) for col in ClipOutput.__table__.columns if col.name not in ("id", "file_path", "clip_id")},
+                                 clip_id=c.id, file_path=str(new)))
+
+
+def test_count_matches_the_app_and_the_list_pages_without_a_cap(env, monkeypatch):
+    ctx, c, cid, mc, key = _setup(env)
+    _more_clips(ctx, cid, 4)
+    monkeypatch.setattr(mcp, "PHONE_PAGE", 2)
+    first = mc.get(f"/m/{key}/list", headers=H).json()
+    app = [o for cl in c.get("/api/clips").json() for o in cl["outputs"] if o["status"] == "ready" and o["review"] == "pending"]
+    assert (first["total"], first["pages"]) == (5, len(app)) and len(first["clips"]) == 2  # the app's waiting set, a page of it
+    seen = [x["clip_id"] for off in (0, 2, 4) for x in mc.get(f"/m/{key}/list?offset={off}", headers=H).json()["clips"]]
+    assert len(seen) == len(set(seen)) == 5
+    # A clip the screener holds back is still shown, with its reason; you may approve it (you=True rules) unless it is quarantined.
+    with ctx.db.session() as s:
+        s.get(Clip, cid).grade = {"score": 5, "tier": "D", "screen": {"pass": True, "reasons": []}}
+    held = next(x for x in mc.get(f"/m/{key}/list?limit=50", headers=H).json()["clips"] if x["clip_id"] == cid)
+    assert held["held_back"] and held["can_approve"]
+    with ctx.db.session() as s:
+        s.get(Clip, cid).safety = {"status": "fail", "flags": []}
+    assert mc.get(f"/m/{key}/list", headers=H).json()["total"] == 4  # quarantined: not waiting in the app either
+
+
+def test_video_and_thumb_look_up_one_output_and_refuse_what_is_not_waiting(env, monkeypatch):
+    ctx, c, cid, mc, key = _setup(env)
+    oid = _oids(mc, key)[0]
+    monkeypatch.setattr(mcp, "_phone_clips", lambda s: 1 / 0)  # the fast path never builds the queue
+    assert mc.get(f"/m/{key}/video/{oid}", headers=H).status_code == 200
+    t = mc.get(f"/m/{key}/thumb/{oid}", headers=H)
+    assert t.status_code == 200 and t.headers["content-type"] == "image/jpeg" and t.content[:2] == b"\xff\xd8"
+    with ctx.db.session() as s:
+        s.get(ClipOutput, oid).review = "approved"
+    assert mc.get(f"/m/{key}/video/{oid}", headers=H).status_code == 404 and mc.get(f"/m/{key}/thumb/{oid}", headers=H).status_code == 404
+    with ctx.db.session() as s:
+        o = s.get(ClipOutput, oid)
+        o.review = "pending"
+        s.get(Clip, o.clip_id).safety = {"status": "fail", "flags": []}
+    assert mc.get(f"/m/{key}/video/{oid}", headers=H).status_code == 404
+    assert mc.get(f"/m/{key}/video/999999", headers=H).status_code == 404
+
+
+def test_json_approve_and_reject_return_the_new_count(env):
+    ctx, c, cid, mc, key = _setup(env)
+    _more_clips(ctx, cid, 2)
+    first, second = _oids(mc, key)[:2]
+    J = {**H, "Accept": "application/json"}
+    r = mc.post(f"/m/{key}/approve/{first}", data={"watched": "1"}, headers=J)
+    assert r.status_code == 400 and not r.json()["ok"] and r.json()["total"] == 3  # not played yet
+    mc.get(f"/m/{key}/video/{first}", headers=H)
+    r = mc.post(f"/m/{key}/approve/{first}", data={"watched": "1", "caption": "x", "original": "x"}, headers=J)
+    assert r.status_code == 200 and r.json()["ok"] and r.json()["total"] == 2
+    r = mc.post(f"/m/{key}/reject/{second}", data={"note": "boring"}, headers=J)
+    assert r.json()["total"] == 1
+    assert mc.get(f"/m/{key}/list", headers=H).json()["total"] == 1
