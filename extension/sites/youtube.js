@@ -3,10 +3,10 @@ Vyral.run(async (job, cfg) => {
   const input = await Vyral.waitFor(() => document.querySelector('input[type="file"][name="Filedata"], ytcp-uploads-file-picker input[type="file"]'),
     90000, "the upload box");
   Vyral.putFile(input, await Vyral.video(job));
-  const title = await Vyral.waitFor(() => document.querySelector("#title-textarea #textbox"), 120000, "the title box");
+  const title = await Vyral.waitFor(() => document.querySelector("#title-textarea #textbox") || Vyral.findField(/title/i), 120000, "the title box");
   await Vyral.sleep(1500); // Studio fills in the file name first: replaced below
   Vyral.type(title, (job.title || "").slice(0, 100));
-  const desc = document.querySelector("#description-textarea #textbox");
+  const desc = document.querySelector("#description-textarea #textbox") || Vyral.findField(/description|tell viewers/i);
   if (desc) Vyral.type(desc, job.caption || "");
   (await Vyral.waitFor(() => document.querySelector('tp-yt-paper-radio-button[name="VIDEO_MADE_FOR_KIDS_NOT_MFK"]'), 30000, "the made-for-kids choice")).click();
   for (let i = 0; i < 3; i++) { // details, video elements, checks
@@ -23,7 +23,7 @@ Vyral.run(async (job, cfg) => {
     const b = document.querySelector("#done-button");
     return b && b.getAttribute("aria-disabled") !== "true" ? b : null;
   }, 15 * 60000, "the Publish button");
-  await Vyral.verify(document.querySelector("#title-textarea #textbox"), (job.title || "").slice(0, 100), "title");
+  await Vyral.verify(document.querySelector("#title-textarea #textbox") || title, (job.title || "").slice(0, 100), "title");
   await Vyral.press(done, job, "filled in. Check it, then press Publish.", () => document.querySelector("#done-button"));
   await Vyral.waitFor(() => /video published|processing will begin|uploaded/i.test(document.body.innerText)
     || !document.querySelector("ytcp-uploads-dialog[opened], #done-button"), 20 * 60000, "the video to publish");

@@ -11,7 +11,7 @@ Vyral.run(async (job, cfg) => {
     '[data-e2e="caption_container"] [contenteditable="true"], .public-DraftEditor-content[contenteditable="true"], div[contenteditable="true"]'),
   120000, "the caption box");
   const postButton = () => {
-    const b = document.querySelector('button[data-e2e="post_video_button"]') || Vyral.byText(/^post$/i, "button");
+    const b = document.querySelector('button[data-e2e="post_video_button"]') || Vyral.findButton(/^post$/i);
     return b && !b.disabled && b.getAttribute("aria-disabled") !== "true" ? b : null;
   };
   // Post is clickable while the video is still uploading or being checked; pressing it then is what makes TikTok say
@@ -38,7 +38,9 @@ Vyral.run(async (job, cfg) => {
   await Vyral.sleep(8000); // let the cover and the checks settle
   // The caption goes in only now: TikTok rebuilds the form while the video uploads, and typing during that is what
   // crashed it. The caption box may have been replaced, so it's looked up again.
-  const box = document.querySelector('[data-e2e="caption_container"] [contenteditable="true"], .public-DraftEditor-content[contenteditable="true"]') || editor;
+  const box = document.querySelector('[data-e2e="caption_container"] [contenteditable="true"], .public-DraftEditor-content[contenteditable="true"]')
+    || Vyral.findField(/caption|description|describe/i) || editor;
+  Vyral.describeScreen();
   Vyral.banner("adding the caption…");
   // Cleared, then typed out: plain words a character at a time, and each #hashtag / @tag picked from TikTok's own
   // list so it's a real hashtag or a real tag of that creator, not just text.

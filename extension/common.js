@@ -152,6 +152,59 @@ const Vyral = {
     el.click();
   },
 
+  // Reading the screen: every visible field and button with what it's for, found by what a person would read
+  // (labels, placeholders, the text on a button), not by one fixed spot in the page that a redesign moves.
+  visible(el) {
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+    return r.width > 2 && r.height > 2 && s.visibility !== "hidden" && s.display !== "none" && s.opacity !== "0";
+  },
+
+  labelOf(el) {
+    const bits = [el.getAttribute("aria-label"), el.getAttribute("aria-placeholder"), el.getAttribute("placeholder"),
+      el.getAttribute("data-placeholder"), el.getAttribute("name"), el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)?.innerText];
+    const by = el.getAttribute("aria-labelledby");
+    if (by) bits.push(...by.split(/\s+/).map((i) => document.getElementById(i)?.innerText));
+    // rich editors draw their placeholder as a sibling ("Add a caption...") rather than an attribute
+    const box = el.parentElement;
+    if (box) bits.push(...[...box.querySelectorAll('[class*="placeholder" i], [data-placeholder]')].map((x) => x.innerText || x.getAttribute("data-placeholder")));
+    return bits.filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
+  },
+
+  fields() {
+    return [...document.querySelectorAll('textarea, input[type="text"], input:not([type]), [contenteditable="true"], [contenteditable="plaintext-only"]')]
+      .filter((el) => this.visible(el) && !el.closest('[contenteditable="true"]:not(:scope)') && !el.disabled)
+      .map((el) => ({ el, label: this.labelOf(el) }));
+  },
+
+  findField(re) {
+    const hits = this.fields().filter((f) => re.test(f.label));
+    hits.sort((a, b) => (b.el.offsetWidth * b.el.offsetHeight) - (a.el.offsetWidth * a.el.offsetHeight)); // the big box, not a search bar
+    return hits[0]?.el || null;
+  },
+
+  // A button by its words, whatever the site built it from (button, div, span, a), climbing to the clickable part.
+  findButton(re, root = document) {
+    const els = [...root.querySelectorAll('button, [role="button"], a, div, span')].filter((el) => {
+      const own = [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join("").trim();
+      const text = (own || (el.children.length <= 1 ? el.innerText : "") || el.getAttribute("aria-label") || "").trim();
+      return re.test(text) && this.visible(el);
+    });
+    for (const el of els) {
+      const target = el.closest('button, [role="button"], a') || el;
+      if (!target.disabled && target.getAttribute("aria-disabled") !== "true") return target;
+    }
+    return null;
+  },
+
+  // What's on screen, for the report: the fields and buttons it can see and what they say.
+  describeScreen() {
+    const f = this.fields().map((x) => `${x.el.tagName.toLowerCase()}[${x.label.slice(0, 40) || "?"}]`).slice(0, 12);
+    const b = [...document.querySelectorAll('button, [role="button"]')].filter((el) => this.visible(el))
+      .map((el) => (el.innerText || el.getAttribute("aria-label") || "").trim().slice(0, 25)).filter(Boolean).slice(0, 25);
+    this.log(`screen: fields ${JSON.stringify(f)} buttons ${JSON.stringify(b)}`);
+  },
+
   banner(text) {
     this.log(text);
     let b = document.getElementById("vyral-banner");
@@ -207,6 +260,7 @@ const Vyral = {
       await this.report({ posted: true, post_url: url || null });
     } catch (e) {
       const why = e.message || String(e);
+      this.describeScreen();
       this.log(`failed: ${why} | on screen: ${JSON.stringify(this.pageErrors())} | at ${location.href}`);
       if (this.blocked()) await chrome.runtime.sendMessage({ type: "attention", stopped: true, text: why });
       await this.report({ posted: false, reason: why });
